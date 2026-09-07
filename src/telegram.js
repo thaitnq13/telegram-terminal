@@ -1,0 +1,142 @@
+// Client Telegram Bot API tối giản — chỉ dùng `fetch` có sẵn của Node >= 18.
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+export const TG_HARD_LIMIT = 4096; // giới hạn cứng 1 tin nhắn Telegram
+const MAX_DOC_BYTES = 50 * 1024 * 1024; // giới hạn sendDocument của Bot API
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export const htmlEscape = (s) =>
+  s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+// "Chi phí" hiển thị của 1 ký tự sau khi escape HTML.
+const costEscaped = (ch) => (ch === '&' ? 5 : ch === '<' || ch === '>' ? 4 : ch.length);
+const costPlain = (ch) => ch.length;
+
+// Chia chuỗi thành các đoạn sao cho tổng chi phí mỗi đoạn <= max.
+export function splitByCost(s, max, cost) {
+  const out = [];
+  let buf = '';
+  let cur = 0;
+  for (const ch of s) {
+    const c = cost(ch);
+    if (cur + c > max && buf.length > 0) {
+      out.push(buf);
+      buf = '';
+      cur = 0;
+    }
+    buf += ch;
+    cur += c;
+  }
+  if (buf.length > 0) out.push(buf);
+  return out;
+}
+
+// Cho phép trỏ sang Bot API server tự host (hoặc server giả khi test).
+const API_BASE = process.env.TT_API_BASE || 'https://api.telegram.org';
+
+export class Telegram {
+  constructor(token) {
+    this.token = token;
+  }
+
+  api(method) {
+    return `${API_BASE}/bot${this.token}/${method}`;
+  }
+
+  async #post(method, params, extra = {}) {
+    return fetch(this.api(method), {
+      method: 'POST',
+      body: new URLSearchParams(params),
+      ...extra,
+    });
+  }
+
+  // Long polling: giữ kết nối tới 50s, client timeout 70s.
+  async getUpdates(offset) {
+    const qs = new URLSearchParams({
+      timeout: '50',
+      offset: String(offset),
+      allowed_updates: '["message"]',
+    });
+    const res = await fetch(`${this.api('getUpdates')}?${qs}`, {
+      signal: AbortSignal.timeout(70_000),
+    });
+    const body = await res.json();
+    if (!body.ok) throw new Error(`telegram: ${body.description || res.status}`);
+    return body.result || [];
+  }
+
+  // Gửi 1 tin nhắn. html=true -> parse_mode HTML; lỗi parse thì tự hạ xuống plain text.
+  async send(chatId, text, html = false) {
+    if (!text) return;
+    let useHtml = html;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const params = {
+        chat_id: String(chatId),
+        text,
+        disable_web_page_preview: 'true',
+      };
+      if (useHtml) params.parse_mode = 'HTML';
+      let res;
+      try {
+        res = await this.#post('sendMessage', params);
+      } catch (e) {
+        console.error('send:', e.message);
+        await sleep(1000);
+        continue;
+      }
+      if (res.status === 429) {
+        const body = await res.json().catch(() => ({}));
+        const wait = body?.parameters?.retry_after || 1;
+        await sleep(wait * 1000);
+        continue;
+      }
+      if (res.status >= 400) {
+        const body = await res.text().catch(() => '');
+        console.error(`send status ${res.status}: ${body}`);
+        if (useHtml) {
+          useHtml = false; // thử lại dạng plain text
+          continue;
+        }
+        return;
+      }
+      return;
+    }
+  }
+
+  async typing(chatId) {
+    try {
+      await this.#post('sendChatAction', { chat_id: String(chatId), action: 'typing' });
+    } catch {
+      /* không quan trọng */
+    }
+  }
+
+  // Chia text thành nhiều tin nhắn vừa giới hạn. code=true -> bọc <pre> cho output shell.
+  async sendChunked(chatId, text, code = false) {
+    if (!text) return;
+    if (code) {
+      for (const c of splitByCost(text, TG_HARD_LIMIT - 20, costEscaped)) {
+        await this.send(chatId, `<pre>${htmlEscape(c)}</pre>`, true);
+      }
+    } else {
+      for (const c of splitByCost(text, TG_HARD_LIMIT - 10, costPlain)) {
+        await this.send(chatId, c, false);
+      }
+    }
+  }
+
+  async sendDocument(chatId, filePath) {
+    const stat = await fs.stat(filePath);
+    if (!stat.isFile()) throw new Error('không phải file');
+    if (stat.size > MAX_DOC_BYTES) throw new Error('file > 50MB, Telegram không nhận');
+    const data = await fs.readFile(filePath);
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    form.append('document', new Blob([data]), path.basename(filePath));
+    const res = await fetch(this.api('sendDocument'), { method: 'POST', body: form });
+    if (!res.ok) throw new Error(`telegram ${res.status}: ${await res.text()}`);
+  }
+}

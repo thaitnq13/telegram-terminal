@@ -1,0 +1,75 @@
+// Đọc config từ file JSON, cho phép biến môi trường ghi đè (tiện cho systemd/launchd).
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const expandHome = (p) =>
+  p && p.startsWith('~') ? path.join(os.homedir(), p.slice(1)) : p;
+
+function defaultShell() {
+  if (process.platform === 'darwin') return '/bin/zsh';
+  return '/bin/bash';
+}
+
+function parseIds(raw) {
+  return String(raw)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map(Number)
+    .filter((n) => Number.isSafeInteger(n));
+}
+
+export function loadConfig(cfgPath) {
+  let c = {};
+  if (cfgPath) {
+    const raw = fs.readFileSync(cfgPath, 'utf8');
+    try {
+      c = JSON.parse(raw);
+    } catch (e) {
+      throw new Error(`config ${cfgPath}: JSON không hợp lệ — ${e.message}`);
+    }
+  }
+
+  const env = process.env;
+  if (env.TT_BOT_TOKEN) c.bot_token = env.TT_BOT_TOKEN;
+  if (env.TT_ALLOWED_USER_IDS) c.allowed_user_ids = parseIds(env.TT_ALLOWED_USER_IDS);
+  if (env.TT_SHELL) c.shell = env.TT_SHELL;
+  if (env.TT_START_DIR) c.start_dir = env.TT_START_DIR;
+  if (env.TT_CLAUDE_BIN) {
+    c.claude_bin = env.TT_CLAUDE_BIN;
+    c.claude_enabled = true;
+  }
+  if (env.TT_CLAUDE_ENABLED === '1' || env.TT_CLAUDE_ENABLED === 'true') {
+    c.claude_enabled = true;
+  }
+  if (env.TT_TIMEOUT) c.command_timeout_seconds = Number(env.TT_TIMEOUT);
+
+  const startDir = expandHome(c.start_dir) || os.homedir();
+
+  return {
+    botToken: c.bot_token || '',
+    allowedUserIds: new Set((c.allowed_user_ids || []).map(Number)),
+    shell: c.shell || defaultShell(),
+    // ["-c"] mặc định; đặt ["-lc"] nếu muốn shell đăng nhập (có alias, nvm, rbenv…)
+    shellArgs: Array.isArray(c.shell_args) && c.shell_args.length ? c.shell_args : ['-c'],
+    startDir: fs.existsSync(startDir) ? startDir : os.homedir(),
+    extraPath: (c.extra_path || []).map(expandHome).filter(Boolean),
+    claudeEnabled: Boolean(c.claude_enabled),
+    claudeBin: expandHome(c.claude_bin) || 'claude',
+    claudeArgs: Array.isArray(c.claude_args) ? c.claude_args : [],
+    commandTimeout: Number(c.command_timeout_seconds || 0), // giây, 0 = không giới hạn
+  };
+}
+
+// PATH cho tiến trình con: extra_path được ưu tiên trước PATH hiện tại.
+// Cần thiết khi chạy dưới launchd/systemd (PATH tối thiểu, không thấy `claude`).
+export function childEnv(cfg) {
+  const extra = cfg.extraPath.filter((p) => fs.existsSync(p));
+  if (extra.length === 0) return { ...process.env };
+  const current = process.env.PATH || '';
+  const merged = [...extra, ...current.split(':')].filter(
+    (p, i, arr) => p && arr.indexOf(p) === i,
+  );
+  return { ...process.env, PATH: merged.join(':') };
+}

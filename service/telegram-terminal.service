@@ -1,0 +1,20 @@
+# systemd unit (Linux/Ubuntu). install.sh sẽ thay __USER__ / __HOME__ / __NODE__.
+[Unit]
+Description=telegram-terminal — điều khiển máy qua bot Telegram
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__HOME__
+ExecStart=__NODE__ /opt/telegram-terminal/src/index.js --config /etc/telegram-terminal/config.json
+Restart=always
+RestartSec=3
+KillMode=mixed
+# Siết bớt quyền — bỏ đi nếu bạn cần bot ghi vào /etc, /usr…
+NoNewPrivileges=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

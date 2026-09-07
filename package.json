@@ -1,0 +1,13 @@
+{
+  "name": "telegram-terminal",
+  "version": "1.0.0",
+  "description": "Bien bot Telegram thanh terminal cho may cua ban (shell + Claude Code headless)",
+  "type": "module",
+  "private": true,
+  "bin": { "telegram-terminal": "src/index.js" },
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js --config config.json"
+  },
+  "engines": { "node": ">=18" }
+}

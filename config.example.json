@@ -1,0 +1,12 @@
+{
+  "bot_token": "123456:ABC-DEF_thay-bang-token-cua-ban",
+  "allowed_user_ids": [],
+  "shell": "",
+  "shell_args": ["-c"],
+  "start_dir": "",
+  "extra_path": ["/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin"],
+  "command_timeout_seconds": 0,
+  "claude_enabled": true,
+  "claude_bin": "claude",
+  "claude_args": []
+}
