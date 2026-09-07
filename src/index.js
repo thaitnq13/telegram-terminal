@@ -11,6 +11,8 @@ import { parseArgs } from 'node:util';
 import { loadConfig } from './config.js';
 import { Telegram } from './telegram.js';
 import { runShell, runClaude } from './runner.js';
+import { listSessions } from './sessions.js';
+import { PERM_LEVELS } from './config.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const esc = (s) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -43,6 +45,12 @@ class Bot {
         cwd: this.cfg.startDir,
         claudeMode: false,
         claudeStarted: false, // đã có hội thoại Claude chưa (để dùng --continue)
+        claudeSessionId: null, // phiên Claude cũ đã /resume vào (dùng --resume)
+        sessionList: [], // kết quả /sessions gần nhất, để /resume <số> tra ra id
+        sessionListCwd: null, // danh sách trên thuộc thư mục nào (đổi cwd -> phải quét lại)
+        permMode: this.cfg.claudePermissionMode, // mức quyền Claude của phiên này
+        lastPrompt: '', // prompt Claude gần nhất, để /yes chạy lại với quyền cao hơn
+        trace: true, // tường thuật Claude gọi tool gì trong lúc chạy
         running: false,
         abort: null,
       };
@@ -93,6 +101,9 @@ class Bot {
 
     if (!this.cfg.allowedUserIds.has(userId)) {
       if (this.cfg.allowedUserIds.size === 0) {
+        // In ra log luôn: chạy nền (launchd/systemd) thì đây là cách duy nhất
+        // lấy được ID mà không phải mở Telegram lên chép tay.
+        console.log(`user ${userId} (@${msg.from.username || '?'}) nhắn tới — allowlist đang trống`);
         await this.tg.send(
           chatId,
           `Bot chưa cấu hình allowlist.\nUser ID của bạn: <b>${userId}</b>\nThêm ID này vào "allowed_user_ids" rồi khởi động lại bot.`,
@@ -123,6 +134,7 @@ class Bot {
         sess.cwd = this.cfg.startDir;
         sess.claudeMode = false;
         sess.claudeStarted = false;
+        sess.claudeSessionId = null;
         return this.tg.send(chatId, `🔄 Đã reset. 📁 ${this.cfg.startDir}`);
 
       case '/cancel':
@@ -133,8 +145,20 @@ class Bot {
         }
         return this.tg.send(chatId, 'Không có lệnh nào đang chạy.');
 
-      case '/mode':
-        return this.tg.send(chatId, `Chế độ hiện tại: ${sess.claudeMode ? 'claude' : 'shell'}`);
+      case '/mode': {
+        const named = sess.sessionList.find((s) => s.id === sess.claudeSessionId);
+        const link = sess.claudeSessionId
+          ? ` · nối phiên ${named?.title ? `🏷️ <b>${esc(named.title)}</b>` : `<code>${esc(sess.claudeSessionId.slice(0, 8))}</code>`}`
+          : sess.claudeStarted
+            ? ' · đang tiếp hội thoại mới nhất'
+            : '';
+        return this.tg.send(
+          chatId,
+          `Chế độ hiện tại: <b>${sess.claudeMode ? 'claude' : 'shell'}</b>${link}\n` +
+            `🔐 quyền Claude: <b>${sess.permMode}</b> · 👁️ tường thuật: <b>${sess.trace ? 'bật' : 'tắt'}</b>\n📁 ${esc(sess.cwd)}`,
+          true,
+        );
+      }
 
       case '/shell':
         sess.claudeMode = false;
@@ -142,7 +166,149 @@ class Bot {
 
       case '/newchat':
         sess.claudeStarted = false;
+        sess.claudeSessionId = null;
         return this.tg.send(chatId, '🆕 Bắt đầu hội thoại Claude mới.');
+
+      case '/sessions': {
+        const list = listSessions(sess.cwd);
+        sess.sessionList = list;
+        sess.sessionListCwd = sess.cwd;
+        if (!list.length) {
+          return this.tg.send(chatId, `Chưa có hội thoại Claude nào trong 📁 ${sess.cwd}`);
+        }
+        const lines = list.map((s, i) => {
+          const d = new Date(s.mtime);
+          const p2 = (n) => String(n).padStart(2, '0');
+          const when = `${p2(d.getDate())}/${p2(d.getMonth() + 1)} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+          const mark = s.id === sess.claudeSessionId ? ' ✅' : '';
+          const bits = [];
+          if (s.title) bits.push(`🏷️ <b>${esc(s.title)}</b>`);
+          if (s.prompt) bits.push(esc(s.prompt.slice(0, s.title ? 45 : 65)));
+          return `<b>${i + 1}.</b> ${when} — ${bits.join(' · ')}${mark}`;
+        });
+        return this.tg.send(
+          chatId,
+          `<b>Hội thoại Claude trong</b> 📁 ${esc(sess.cwd)}\n\n${lines.join('\n')}\n\nGõ <code>/resume &lt;số&gt;</code> hoặc <code>/resume &lt;tên&gt;</code> để nối lại.`,
+          true,
+        );
+      }
+
+      case '/resume': {
+        if (!this.cfg.claudeEnabled) {
+          return this.tg.send(chatId, 'Claude chưa được bật trong cấu hình (claude_enabled=false).');
+        }
+        if (!arg) {
+          return this.tg.send(chatId, 'Dùng: /resume <số> · /resume <tên phiên> · /resume <session-id>');
+        }
+        // Danh sách phải thuộc đúng thư mục hiện tại — /sessions ở thư mục A rồi
+        // cd sang B mà vẫn dùng số cũ thì sẽ nối nhầm phiên.
+        if (sess.sessionListCwd !== sess.cwd || !sess.sessionList.length) {
+          sess.sessionList = listSessions(sess.cwd);
+          sess.sessionListCwd = sess.cwd;
+        }
+        let picked = null;
+        if (/^\d+$/.test(arg)) {
+          picked = sess.sessionList[Number(arg) - 1];
+          if (!picked) {
+            return this.tg.send(chatId, 'Số không hợp lệ. Gõ /sessions để xem danh sách.');
+          }
+        } else if (/^[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}$/.test(arg)) {
+          picked = { id: arg, title: '', prompt: '' };
+        } else {
+          const q = arg.trim().toLowerCase();
+          // Khớp tuyệt đối thắng khớp một phần: có phiên tên đúng "darkerp" thì
+          // đừng bắt người dùng chọn lại chỉ vì còn "darkerp worktrees".
+          const exact = sess.sessionList.filter((s) => (s.title || '').toLowerCase() === q);
+          const hits = exact.length
+            ? exact
+            : sess.sessionList.filter((s) => (s.title || '').toLowerCase().includes(q));
+          if (hits.length === 0) {
+            return this.tg.send(chatId, `Không có phiên nào tên chứa "${esc(arg)}". Gõ /sessions để xem danh sách.`, true);
+          }
+          if (hits.length > 1) {
+            const names = hits.map((s) => `• ${esc(s.title)}`).join('\n');
+            return this.tg.send(chatId, `Có ${hits.length} phiên trùng tên:\n${names}\n\nGõ /sessions rồi /resume &lt;số&gt;.`, true);
+          }
+          picked = hits[0];
+        }
+        sess.claudeSessionId = picked.id;
+        sess.claudeMode = true;
+        sess.claudeStarted = true;
+        return this.tg.send(
+          chatId,
+          `🔗 Đã nối vào hội thoại ` +
+            (picked.title ? `🏷️ <b>${esc(picked.title)}</b>` : `<code>${esc(picked.id.slice(0, 8))}</code>`) +
+            (picked.prompt ? `\n<i>${esc(picked.prompt.slice(0, 80))}</i>` : '') +
+            '\n\nGửi prompt để nói tiếp · /newchat để bắt đầu hội thoại mới.',
+          true,
+        );
+      }
+
+      case '/trace': {
+        if (arg === 'on' || arg === 'off') sess.trace = arg === 'on';
+        else if (arg) return this.tg.send(chatId, 'Dùng: /trace on · /trace off');
+        else sess.trace = !sess.trace; // gõ trơn = đảo trạng thái
+        return this.tg.send(
+          chatId,
+          sess.trace
+            ? '👁️ Tường thuật: <b>bật</b> — sẽ thấy Claude gọi tool gì, kèm thời lượng &amp; chi phí.'
+            : '🙈 Tường thuật: <b>tắt</b> — chỉ nhận câu trả lời cuối.',
+          true,
+        );
+      }
+
+      case '/perm': {
+        const nice = {
+          ask: 'hỏi — Claude sẽ TỪ CHỐI khi cần quyền (an toàn nhất)',
+          edits: 'tự duyệt sửa file &amp; chạy lệnh',
+          all: '⚠️ duyệt TẤT CẢ, không hỏi gì',
+        };
+        if (!arg) {
+          const lines = PERM_LEVELS.map(
+            (l) => `${l === sess.permMode ? '▶' : ' '} <code>/perm ${l}</code> — ${nice[l]}`,
+          );
+          return this.tg.send(
+            chatId,
+            `<b>Mức quyền Claude:</b> <b>${sess.permMode}</b>\n\n${lines.join('\n')}`,
+            true,
+          );
+        }
+        if (!PERM_LEVELS.includes(arg)) {
+          return this.tg.send(chatId, `Mức không hợp lệ. Chọn: ${PERM_LEVELS.join(' · ')}`);
+        }
+        sess.permMode = arg;
+        const warn = arg === 'all' ? '\n\n⚠️ Claude được chạy mọi lệnh dưới user của bạn, không hỏi gì nữa.' : '';
+        return this.tg.send(chatId, `🔐 Mức quyền: <b>${arg}</b> — ${nice[arg]}${warn}`, true);
+      }
+
+      case '/yes':
+      case '/y': {
+        if (!this.cfg.claudeEnabled) {
+          return this.tg.send(chatId, 'Claude chưa được bật trong cấu hình (claude_enabled=false).');
+        }
+        if (!sess.lastPrompt) {
+          return this.tg.send(chatId, 'Chưa có prompt nào để chạy lại. Gửi prompt cho Claude trước đã.');
+        }
+        // "Duyệt" = chạy lại ĐÚNG prompt vừa rồi với quyền cao hơn. Headless
+        // không hỏi được, nên đây là chỗ bạn nói "yes" — chỉ cho lượt này.
+        const once = arg === 'all' ? 'all' : 'edits';
+        await this.tg.send(
+          chatId,
+          `👍 Chạy lại với quyền <b>${once}</b>:\n<i>${esc(sess.lastPrompt.slice(0, 90))}</i>`,
+          true,
+        );
+        return this.execGuarded(chatId, sess, (signal) =>
+          runClaude({
+            tg: this.tg,
+            chatId,
+            cfg: this.cfg,
+            session: sess,
+            prompt: sess.lastPrompt,
+            signal,
+            permMode: once,
+          }),
+        );
+      }
 
       case '/get': {
         if (!arg) return this.tg.send(chatId, 'Dùng: /get <đường dẫn file>');
@@ -170,9 +336,11 @@ class Bot {
         if (!arg) {
           return this.tg.send(
             chatId,
-            '🤖 Đã chuyển sang chế độ Claude. Gửi prompt bất kỳ.\n/shell để quay lại shell · /newchat để bắt đầu lại.',
+            `🤖 Đã chuyển sang chế độ Claude (quyền: ${sess.permMode}). Gửi prompt bất kỳ.\n` +
+              '/yes duyệt lại khi bị chặn · /perm đổi mức quyền · /newchat bắt đầu lại.',
           );
         }
+        sess.lastPrompt = arg;
         return this.execGuarded(chatId, sess, (signal) =>
           runClaude({ tg: this.tg, chatId, cfg: this.cfg, session: sess, prompt: arg, signal }),
         );
@@ -191,6 +359,7 @@ class Bot {
 
     // Không phải lệnh của bot -> chạy theo chế độ hiện tại.
     if (sess.claudeMode && this.cfg.claudeEnabled) {
+      sess.lastPrompt = text;
       return this.execGuarded(chatId, sess, (signal) =>
         runClaude({ tg: this.tg, chatId, cfg: this.cfg, session: sess, prompt: text, signal }),
       );
@@ -212,6 +381,11 @@ Gửi bất kỳ dòng nào = chạy lệnh shell (giữ thư mục giữa các 
 /c &lt;prompt&gt; — viết tắt của /claude
 /shell — quay lại chế độ shell
 /newchat — hội thoại Claude mới
+/sessions — hội thoại Claude đã có ở thư mục này
+/resume &lt;số|tên&gt; — nối lại một hội thoại cũ
+/yes — Claude bị chặn quyền? chạy lại prompt vừa rồi và duyệt
+/perm &lt;ask|edits|all&gt; — mức quyền Claude cho cả phiên
+/trace &lt;on|off&gt; — xem Claude đang gọi tool gì
 /get &lt;file&gt; — tải file về Telegram
 /mode — xem chế độ hiện tại
 /pwd — thư mục hiện tại

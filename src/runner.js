@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { Flusher } from './stream.js';
-import { childEnv } from './config.js';
+import { childEnv, PERM_FLAG } from './config.js';
+import { ClaudeTrace } from './claudeStream.js';
 
 export const shellQuote = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`;
 
@@ -14,15 +15,17 @@ export const shellQuote = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`;
 const EXIT_GRACE_MS = 1500;
 
 // Chạy `child`, stream stdout+stderr, kill cả process group khi signal bị abort.
-function streamCmd({ tg, chatId, child, code, signal }) {
+function streamCmd({ tg, chatId, child, code, signal, sink }) {
   return new Promise((resolve) => {
-    const f = new Flusher(tg, chatId, code);
+    // sink mặc định gom byte thô; runClaude truyền ClaudeTrace để đọc stream-json.
+    const f = sink || new Flusher(tg, chatId, code);
     let settled = false;
     let spawnErr = null;
     let graceTimer = null;
 
     child.stdout?.on('data', (d) => f.write(d));
-    child.stderr?.on('data', (d) => f.write(d));
+    // Claude in log/cảnh báo ra stderr nhưng stdout mới là JSON — không trộn vào nhau.
+    child.stderr?.on('data', (d) => (f.writeErr ? f.writeErr(d) : f.write(d)));
 
     const stopLoop = f.startLoop();
 
@@ -135,9 +138,18 @@ export async function runShell({ tg, chatId, cfg, session, cmdline, signal }) {
 }
 
 // Chạy Claude Code ở chế độ headless (`claude -p`), giữ mạch hội thoại bằng --continue.
-export async function runClaude({ tg, chatId, cfg, session, prompt, signal }) {
-  const args = ['-p', prompt];
-  if (session.claudeStarted) args.push('--continue');
+export async function runClaude({ tg, chatId, cfg, session, prompt, signal, permMode }) {
+  // permMode: mức quyền dùng RIÊNG cho lượt này (lệnh /yes). Không có thì lấy
+  // mức của phiên.
+  const level = permMode || session.permMode || cfg.claudePermissionMode;
+  // stream-json: thấy được Claude gọi tool gì theo thời gian thực, và bắt được
+  // sự kiện permission_denied. --verbose là bắt buộc khi dùng chung với -p.
+  const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose'];
+  if (PERM_FLAG[level]) args.push('--permission-mode', PERM_FLAG[level]);
+  // Đã /resume vào một phiên cụ thể -> bám đúng phiên đó. Không thì --continue
+  // (nối phiên gần nhất của thư mục hiện tại).
+  if (session.claudeSessionId) args.push('--resume', session.claudeSessionId);
+  else if (session.claudeStarted) args.push('--continue');
   args.push(...cfg.claudeArgs);
 
   const child = spawn(cfg.claudeBin, args, {
@@ -147,12 +159,14 @@ export async function runClaude({ tg, chatId, cfg, session, prompt, signal }) {
     env: childEnv(cfg),
   });
 
-  const { flusher, exitCode, error } = await streamCmd({
+  const trace = new ClaudeTrace(tg, chatId, session.trace !== false);
+  const { exitCode, error } = await streamCmd({
     tg,
     chatId,
     child,
     code: false,
     signal,
+    sink: trace,
   });
   // Chỉ đánh dấu "đã có hội thoại" khi thực sự chạy XONG và thành công — chạy
   // hỏng (chưa đăng nhập, sai bin, bị huỷ) mà đánh dấu thì lần sau `--continue`
@@ -170,8 +184,30 @@ export async function runClaude({ tg, chatId, cfg, session, prompt, signal }) {
       false,
     );
   } else if (exitCode !== 0) {
-    await tg.send(chatId, `⚠️ claude thoát với mã ${exitCode}`, false);
-  } else if (flusher.sent === 0) {
+    const detail = trace.stderr.trim().split('\n').pop() || '';
+    await tg.send(chatId, `⚠️ claude thoát với mã ${exitCode}${detail ? `\n${detail}` : ''}`, false);
+  } else if (trace.sent === 0 && !trace.denied.length) {
     await tg.send(chatId, '✓ (Claude không trả về nội dung)', false);
+  }
+
+  // Bị chặn quyền -> nói thẳng cách xử lý, khỏi phải đoán.
+  if (trace.denied.length && !signal.aborted) {
+    const names = [...new Set(trace.denied)].join(', ');
+    await tg.send(
+      chatId,
+      `⛔ Claude bị chặn ở: <b>${names}</b>\n` +
+        'Gõ <code>/yes</code> để duyệt và chạy lại · <code>/yes all</code> nếu là lệnh git ghi.',
+      true,
+    );
+  }
+
+  // Tóm tắt chi phí/thời lượng — chỉ khi đang bật tường thuật.
+  const r = trace.result;
+  if (r && session.trace !== false && !signal.aborted) {
+    const bits = [];
+    if (typeof r.duration_ms === 'number') bits.push(`⏱️ ${(r.duration_ms / 1000).toFixed(1)}s`);
+    if (typeof r.num_turns === 'number') bits.push(`${r.num_turns} lượt`);
+    if (typeof r.total_cost_usd === 'number') bits.push(`$${r.total_cost_usd.toFixed(4)}`);
+    if (bits.length) await tg.send(chatId, bits.join(' · '), false);
   }
 }

@@ -11,6 +11,13 @@ function defaultShell() {
   return '/bin/bash';
 }
 
+// Mức quyền cho Claude, ánh xạ sang --permission-mode của CLI.
+// ask   -> không truyền cờ; Claude tự TỪ CHỐI khi cần quyền (headless không hỏi được)
+// edits -> acceptEdits: tự duyệt sửa file và chạy lệnh
+// all   -> bypassPermissions: duyệt tất cả, không hỏi gì
+export const PERM_LEVELS = ['ask', 'edits', 'all'];
+export const PERM_FLAG = { ask: null, edits: 'acceptEdits', all: 'bypassPermissions' };
+
 function parseIds(raw) {
   return String(raw)
     .split(',')
@@ -47,6 +54,7 @@ export function loadConfig(cfgPath) {
     );
   }
   if (env.TT_TIMEOUT) c.command_timeout_seconds = Number(env.TT_TIMEOUT);
+  if (env.TT_CLAUDE_PERM) c.claude_permission_mode = env.TT_CLAUDE_PERM;
 
   const startDir = expandHome(c.start_dir) || os.homedir();
   // Giá trị rác (chữ, âm, NaN) -> coi như không giới hạn, đừng để NaN lọt xuống.
@@ -69,6 +77,10 @@ export function loadConfig(cfgPath) {
     claudeEnabled: Boolean(c.claude_enabled),
     claudeBin: expandHome(c.claude_bin) || 'claude',
     claudeArgs: Array.isArray(c.claude_args) ? c.claude_args : [],
+    // Giá trị lạ -> quay về 'ask' (mức an toàn nhất), không im lặng mở quyền.
+    claudePermissionMode: PERM_LEVELS.includes(c.claude_permission_mode)
+      ? c.claude_permission_mode
+      : 'ask',
     commandTimeout: Number.isFinite(timeout) && timeout > 0 ? timeout : 0, // giây, 0 = không giới hạn
   };
 }

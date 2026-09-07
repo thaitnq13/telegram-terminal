@@ -4,10 +4,22 @@
   "description": "Bien bot Telegram thanh terminal cho may cua ban (shell + Claude Code headless)",
   "type": "module",
   "private": true,
-  "bin": { "telegram-terminal": "src/index.js" },
+  "bin": {
+    "telegram-terminal": "src/index.js"
+  },
   "main": "src/index.js",
   "scripts": {
-    "start": "node src/index.js --config config.json"
+    "start": "node src/index.js --config config.json",
+    "stop": "pkill -f '[n]ode src/index.js' && echo '🛑 Đã tắt bot.' || echo 'Không có bot nào đang chạy.'",
+    "status": "pgrep -fl '[n]ode src/index.js' || echo '⚪️ Không có bot nào đang chạy.'",
+    "service": "./install.sh",
+    "service:start": "./scripts/service.sh start",
+    "service:stop": "./scripts/service.sh stop",
+    "service:restart": "./scripts/service.sh restart",
+    "service:status": "./scripts/service.sh status",
+    "logs": "./scripts/service.sh logs"
   },
-  "engines": { "node": ">=18" }
+  "engines": {
+    "node": ">=18"
+  }
 }
