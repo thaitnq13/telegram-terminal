@@ -40,16 +40,27 @@ export function loadConfig(cfgPath) {
     c.claude_bin = env.TT_CLAUDE_BIN;
     c.claude_enabled = true;
   }
-  if (env.TT_CLAUDE_ENABLED === '1' || env.TT_CLAUDE_ENABLED === 'true') {
-    c.claude_enabled = true;
+  // Đặt sau TT_CLAUDE_BIN để env vẫn tắt được Claude (0/false/no/off).
+  if (env.TT_CLAUDE_ENABLED != null && env.TT_CLAUDE_ENABLED !== '') {
+    c.claude_enabled = ['1', 'true', 'yes', 'on'].includes(
+      env.TT_CLAUDE_ENABLED.trim().toLowerCase(),
+    );
   }
   if (env.TT_TIMEOUT) c.command_timeout_seconds = Number(env.TT_TIMEOUT);
 
   const startDir = expandHome(c.start_dir) || os.homedir();
+  // Giá trị rác (chữ, âm, NaN) -> coi như không giới hạn, đừng để NaN lọt xuống.
+  const timeout = Number(c.command_timeout_seconds);
 
   return {
     botToken: c.bot_token || '',
-    allowedUserIds: new Set((c.allowed_user_ids || []).map(Number)),
+    // Lọc ID hỏng ngay từ đầu — NaN trong Set sẽ không bao giờ khớp và làm việc
+    // chẩn đoán "sao bot không nhận tôi" trở nên rất khó.
+    allowedUserIds: new Set(
+      (Array.isArray(c.allowed_user_ids) ? c.allowed_user_ids : [])
+        .map(Number)
+        .filter(Number.isSafeInteger),
+    ),
     shell: c.shell || defaultShell(),
     // ["-c"] mặc định; đặt ["-lc"] nếu muốn shell đăng nhập (có alias, nvm, rbenv…)
     shellArgs: Array.isArray(c.shell_args) && c.shell_args.length ? c.shell_args : ['-c'],
@@ -58,7 +69,7 @@ export function loadConfig(cfgPath) {
     claudeEnabled: Boolean(c.claude_enabled),
     claudeBin: expandHome(c.claude_bin) || 'claude',
     claudeArgs: Array.isArray(c.claude_args) ? c.claude_args : [],
-    commandTimeout: Number(c.command_timeout_seconds || 0), // giây, 0 = không giới hạn
+    commandTimeout: Number.isFinite(timeout) && timeout > 0 ? timeout : 0, // giây, 0 = không giới hạn
   };
 }
 

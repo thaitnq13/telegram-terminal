@@ -10,12 +10,16 @@ import { childEnv } from './config.js';
 
 export const shellQuote = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`;
 
+// Sau khi tiến trình thoát, chờ nốt pipe bao lâu trước khi chốt kết quả.
+const EXIT_GRACE_MS = 1500;
+
 // Chạy `child`, stream stdout+stderr, kill cả process group khi signal bị abort.
 function streamCmd({ tg, chatId, child, code, signal }) {
   return new Promise((resolve) => {
     const f = new Flusher(tg, chatId, code);
     let settled = false;
     let spawnErr = null;
+    let graceTimer = null;
 
     child.stdout?.on('data', (d) => f.write(d));
     child.stderr?.on('data', (d) => f.write(d));
@@ -42,8 +46,16 @@ function streamCmd({ tg, chatId, child, code, signal }) {
     const settle = async (exitCode) => {
       if (settled) return;
       settled = true;
+      if (graceTimer) clearTimeout(graceTimer);
       stopLoop();
       signal.removeEventListener('abort', killGroup);
+      // Ngừng gom output nhưng vẫn xả pipe vào hư không: nếu để pipe đầy, tiến
+      // trình nền còn sống sẽ bị block khi ghi stdout.
+      for (const s of [child.stdout, child.stderr]) {
+        s?.removeAllListeners('data');
+        s?.resume();
+      }
+      child.unref();
       await f.drain(true);
       resolve({ flusher: f, exitCode, error: spawnErr });
     };
@@ -51,6 +63,12 @@ function streamCmd({ tg, chatId, child, code, signal }) {
     child.on('error', (err) => {
       spawnErr = err;
       settle(null);
+    });
+    // 'close' chỉ đến khi MỌI bên giữ pipe đã đóng. Lệnh dạng `npm run dev &`
+    // để tiến trình nền giữ stdout -> 'close' không bao giờ tới và cả phiên chat
+    // bị kẹt ở trạng thái "đang chạy". Nên chốt theo 'exit' + một nhịp chờ.
+    child.on('exit', (exitCode) => {
+      graceTimer = setTimeout(() => settle(exitCode), EXIT_GRACE_MS);
     });
     child.on('close', (exitCode) => settle(exitCode));
   });
@@ -129,21 +147,30 @@ export async function runClaude({ tg, chatId, cfg, session, prompt, signal }) {
     env: childEnv(cfg),
   });
 
-  const { flusher, error } = await streamCmd({ tg, chatId, child, code: false, signal });
-  // Chỉ đánh dấu "đã có hội thoại" khi thực sự chạy được — nếu không lần sau
-  // `--continue` sẽ trỏ vào một phiên không tồn tại.
-  if (!error) session.claudeStarted = true;
+  const { flusher, exitCode, error } = await streamCmd({
+    tg,
+    chatId,
+    child,
+    code: false,
+    signal,
+  });
+  // Chỉ đánh dấu "đã có hội thoại" khi thực sự chạy XONG và thành công — chạy
+  // hỏng (chưa đăng nhập, sai bin, bị huỷ) mà đánh dấu thì lần sau `--continue`
+  // sẽ trỏ vào một phiên không tồn tại và hỏng luôn từ đó về sau.
+  if (!error && !signal.aborted && exitCode === 0) session.claudeStarted = true;
 
   if (signal.reason === 'timeout') {
     await tg.send(chatId, '⏱️ Claude hết thời gian, đã huỷ.', false);
   } else if (signal.aborted) {
     await tg.send(chatId, '🛑 Đã huỷ.', false);
-  } else if (error && flusher.sent === 0) {
+  } else if (error) {
     await tg.send(
       chatId,
       `⚠️ claude: ${error.message}\n(kiểm tra: đã cài \`claude\` và đăng nhập cho user này chưa? Nếu chạy dưới dịch vụ nền, thêm đường dẫn vào "extra_path".)`,
       false,
     );
+  } else if (exitCode !== 0) {
+    await tg.send(chatId, `⚠️ claude thoát với mã ${exitCode}`, false);
   } else if (flusher.sent === 0) {
     await tg.send(chatId, '✓ (Claude không trả về nội dung)', false);
   }

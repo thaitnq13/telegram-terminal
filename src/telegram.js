@@ -10,6 +10,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const htmlEscape = (s) =>
   s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
+// Hạ HTML về plain text — dùng khi Telegram từ chối parse_mode HTML, để người
+// dùng thấy nội dung thật chứ không phải <pre> và &amp; lộ ra.
+export const htmlToPlain = (s) =>
+  s
+    .replace(/<\/?(?:pre|code|b|i|u|s)>/g, '')
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&amp;', '&');
+
 // "Chi phí" hiển thị của 1 ký tự sau khi escape HTML.
 const costEscaped = (ch) => (ch === '&' ? 5 : ch === '<' || ch === '>' ? 4 : ch.length);
 const costPlain = (ch) => ch.length;
@@ -69,13 +78,23 @@ export class Telegram {
   }
 
   // Gửi 1 tin nhắn. html=true -> parse_mode HTML; lỗi parse thì tự hạ xuống plain text.
+  // Text vượt giới hạn được chia nhỏ thay vì bị Telegram từ chối rồi mất luôn.
   async send(chatId, text, html = false) {
     if (!text) return;
+    if (text.length <= TG_HARD_LIMIT) return this.#sendOne(chatId, text, html);
+    const plain = html ? htmlToPlain(text) : text;
+    for (const c of splitByCost(plain, TG_HARD_LIMIT, costPlain)) {
+      await this.#sendOne(chatId, c, false);
+    }
+  }
+
+  async #sendOne(chatId, text, html) {
+    let body = text;
     let useHtml = html;
     for (let attempt = 0; attempt < 3; attempt++) {
       const params = {
         chat_id: String(chatId),
-        text,
+        text: body,
         disable_web_page_preview: 'true',
       };
       if (useHtml) params.parse_mode = 'HTML';
@@ -88,16 +107,19 @@ export class Telegram {
         continue;
       }
       if (res.status === 429) {
-        const body = await res.json().catch(() => ({}));
-        const wait = body?.parameters?.retry_after || 1;
+        const info = await res.json().catch(() => ({}));
+        const wait = info?.parameters?.retry_after || 1;
         await sleep(wait * 1000);
         continue;
       }
       if (res.status >= 400) {
-        const body = await res.text().catch(() => '');
-        console.error(`send status ${res.status}: ${body}`);
+        const detail = await res.text().catch(() => '');
+        console.error(`send status ${res.status}: ${detail}`);
         if (useHtml) {
-          useHtml = false; // thử lại dạng plain text
+          // Thử lại dạng plain text — phải gỡ luôn markup, nếu không người dùng
+          // sẽ thấy <pre>…</pre> và &lt; hiện nguyên xi.
+          body = htmlToPlain(body);
+          useHtml = false;
           continue;
         }
         return;

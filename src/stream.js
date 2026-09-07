@@ -39,7 +39,10 @@ export class Flusher {
   }
 
   async #drain(all) {
-    if (this.truncated || this.len === 0) return;
+    if (this.truncated) return;
+    // Lần drain cuối vẫn phải chạy dù buffer rỗng: StringDecoder có thể đang giữ
+    // vài byte lẻ của một ký tự UTF-8 bị cắt đôi ở lần flush trước.
+    if (this.len === 0 && !all) return;
     const buf = Buffer.concat(this.parts, this.len);
     let slice;
     if (all) {

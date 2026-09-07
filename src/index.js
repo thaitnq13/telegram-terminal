@@ -180,8 +180,13 @@ class Bot {
 
     // Lệnh lạ dạng "/tenlenh" — nhiều khả năng gõ nhầm, không đem đi chạy shell.
     // Đường dẫn tuyệt đối như /usr/bin/uptime vẫn chạy bình thường (có dấu / thứ hai).
-    if (/^\/[A-Za-z][\w-]*$/.test(cmd) && !text.includes(' ')) {
-      return this.tg.send(chatId, `Không rõ lệnh ${esc(cmd)}. /help để xem danh sách.`);
+    // Không xét thêm khoảng trắng: "/pdw ~" cũng là gõ nhầm, không phải lệnh shell.
+    if (/^\/[A-Za-z][\w-]*$/.test(cmd)) {
+      return this.tg.send(
+        chatId,
+        `Không rõ lệnh <code>${esc(cmd)}</code>. /help để xem danh sách.`,
+        true,
+      );
     }
 
     // Không phải lệnh của bot -> chạy theo chế độ hiện tại.
@@ -210,7 +215,7 @@ Gửi bất kỳ dòng nào = chạy lệnh shell (giữ thư mục giữa các 
 /get &lt;file&gt; — tải file về Telegram
 /mode — xem chế độ hiện tại
 /pwd — thư mục hiện tại
-/cancel — huỷ lệnh đang chạy
+/cancel · /stop — huỷ lệnh đang chạy
 /reset — reset thư mục &amp; chế độ
 /id — xem User ID / Chat ID
 /help — trợ giúp
@@ -221,9 +226,13 @@ Shell: <code>${esc(this.cfg.shell)}</code> · Claude: ${claudeLine}`;
   async run() {
     for (const sig of ['SIGINT', 'SIGTERM']) {
       process.on(sig, () => {
+        if (this.stopping) process.exit(0); // nhấn lần hai = thoát ngay
         console.log('đang tắt…');
         this.stopping = true;
-        process.exit(0);
+        // Tiến trình con nằm ở process group riêng nên KHÔNG chết theo bot.
+        // Huỷ chúng trước, nếu không mỗi lần restart lại bỏ lại một cây tiến trình mồ côi.
+        for (const s of this.sessions.values()) s.abort?.();
+        setTimeout(() => process.exit(0), 500);
       });
     }
     let offset = 0;

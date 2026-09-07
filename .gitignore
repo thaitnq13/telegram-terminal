@@ -1,0 +1,9 @@
+# Bí mật — KHÔNG BAO GIỜ commit (chứa bot_token)
+config.json
+*.local.json
+
+# Rác hệ thống / bản đóng gói
+.DS_Store
+*.zip
+node_modules/
+npm-debug.log*
