@@ -5,13 +5,23 @@
 // Gửi prompt      -> chạy `claude -p` headless ngay trên máy đó.
 //
 // Không phụ thuộc package ngoài: chỉ dùng thư viện chuẩn của Node >= 18.
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { loadConfig } from './config.js';
-import { Telegram } from './telegram.js';
-import { runShell, runClaude } from './runner.js';
+import { Telegram, netError } from './telegram.js';
+import { runShell, runClaude, shellQuote } from './runner.js';
 import { listSessions } from './sessions.js';
+import { listChromeProfiles, resolveProfile, chromeUrlCmd, profileLabel } from './chrome.js';
+import { firstVideo, videoLabel, watchUrl, searchUrl, HOME_URL } from './youtube.js';
+import { capture, countDisplays, SCREEN_PERM_HELP } from './screenshot.js';
+import {
+  readClipboard, writeClipboard, getVolume, setVolume, setMuted,
+  status as sysStatus, lockScreen, sleepNow, startCaffeinate, stopCaffeinate,
+} from './system.js';
+import fsp from 'node:fs/promises';
+import { togglePlay, nextVideo, closeYoutubeTabs, currentYoutubeUrl, NoTabError, NoAccessError, explainNoTab, ACCESS_HELP } from './ytcontrol.js';
 import { PERM_LEVELS } from './config.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -23,6 +33,56 @@ function splitCmd(text) {
   const i = text.search(/[\s]/);
   if (i < 0) return [stripBotName(text), ''];
   return [stripBotName(text.slice(0, i)), text.slice(i + 1).trim()];
+}
+
+// Phân biệt URL với tên app để `/open` đoán đúng ý: "youtube.com" mở trong
+// browser mặc định, "Google Chrome" thì mở app. Tất cả đi qua shellQuote nên
+// khoảng trắng hay ký tự lạ trong tên app/URL không phá được câu lệnh.
+const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i;
+const looksLikeDomain = /^[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i;
+
+function openCmd(arg, profileDir) {
+  if (hasScheme.test(arg)) return chromeUrlCmd(arg, profileDir);
+  if (looksLikeDomain.test(arg)) return chromeUrlCmd(`https://${arg}`, profileDir);
+  // Tên app thì profile vô nghĩa.
+  return `open -a ${shellQuote(arg)}`;
+}
+
+// Rút file từ một tin nhắn Telegram. `photo` là mảng nhiều cỡ, phần tử cuối là
+// cỡ lớn nhất — lấy cỡ đó, không ai muốn nhận về bản thumbnail.
+function incomingFile(msg) {
+  if (msg.document) return { id: msg.document.file_id, name: msg.document.file_name, size: msg.document.file_size };
+  if (Array.isArray(msg.photo) && msg.photo.length) {
+    const big = msg.photo[msg.photo.length - 1];
+    return { id: big.file_id, name: `photo-${msg.message_id}.jpg`, size: big.file_size };
+  }
+  if (msg.video) return { id: msg.video.file_id, name: msg.video.file_name || `video-${msg.message_id}.mp4`, size: msg.video.file_size };
+  if (msg.audio) return { id: msg.audio.file_id, name: msg.audio.file_name || `audio-${msg.message_id}.m4a`, size: msg.audio.file_size };
+  if (msg.voice) return { id: msg.voice.file_id, name: `voice-${msg.message_id}.ogg`, size: msg.voice.file_size };
+  if (msg.video_note) return { id: msg.video_note.file_id, name: `videonote-${msg.message_id}.mp4`, size: msg.video_note.file_size };
+  return null;
+}
+
+// Tên file do người khác đặt, không tin được: chỉ giữ phần basename và chặn tên
+// rỗng / toàn dấu chấm, để không ai ghi được ra ngoài thư mục đích.
+function safeName(name, fallback) {
+  const base = path.basename(String(name || '')).replace(/[/\\]/g, '').trim();
+  return base && !/^\.+$/.test(base) ? base : fallback;
+}
+
+// Không ghi đè file có sẵn — chèn -1, -2… trước phần mở rộng.
+async function freePath(dir, name) {
+  const ext = path.extname(name);
+  const stem = name.slice(0, name.length - ext.length);
+  for (let i = 0; i < 100; i++) {
+    const p = path.join(dir, i === 0 ? name : `${stem}-${i}${ext}`);
+    try {
+      await fsp.access(p);
+    } catch {
+      return p;
+    }
+  }
+  return path.join(dir, `${stem}-${Date.now()}${ext}`);
 }
 
 // Bỏ hậu tố @tenbot mà Telegram thêm vào lệnh trong group chat.
@@ -51,6 +111,8 @@ class Bot {
         permMode: this.cfg.claudePermissionMode, // mức quyền Claude của phiên này
         lastPrompt: '', // prompt Claude gần nhất, để /yes chạy lại với quyền cao hơn
         trace: true, // tường thuật Claude gọi tool gì trong lúc chạy
+        chromeProfile: this.cfg.chromeProfile, // thư mục profile Chrome cho /open, /yt ('' = để Chrome tự quyết)
+        caffeinatePid: null, // tiến trình caffeinate của /awake, để /awake off giết đúng nó
         running: false,
         abort: null,
       };
@@ -86,11 +148,54 @@ class Bot {
     }
   }
 
+  async saveIncoming(chatId, sess, file) {
+    return this.execGuarded(chatId, sess, async () => {
+      let info;
+      try {
+        info = await this.tg.getFile(file.id);
+      } catch (e) {
+        // Bot API không cho tải file > 20MB — nói thẳng giới hạn thay vì để
+        // người dùng đoán vì sao "gửi mà không thấy gì".
+        await this.tg.send(chatId, `⚠️ Không lấy được file: ${esc(e.message)}\n(Bot API chỉ tải được file ≤ 20MB.)`, true);
+        return;
+      }
+      const name = safeName(file.name || info.file_path, `file-${Date.now()}`);
+      const dest = await freePath(sess.cwd, name);
+      const bytes = await this.tg.downloadFile(info.file_path, dest);
+      await this.tg.send(
+        chatId,
+        `📥 Đã lưu <code>${esc(path.basename(dest))}</code> (${(bytes / 1024).toFixed(0)} KB)\n📁 ${esc(sess.cwd)}`,
+        true,
+      );
+    });
+  }
+
+  // Gói các lệnh điều khiển YouTube: lỗi hay gặp không phải "bug" mà là thiếu
+  // điều kiện (Chrome tạm chiếm Apple Event, hoặc chưa bật JS from Apple Events)
+  // — nên dịch thành chỉ dẫn làm được thay vì ném nguyên văn osascript ra.
+  async ytAction(chatId, fn) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (e instanceof NoTabError) {
+        await this.tg.send(chatId, `⚠️ ${e.message}.\n${await explainNoTab()}`);
+        return null;
+      }
+      if (e instanceof NoAccessError) {
+        await this.tg.send(chatId, `⚠️ ${e.message}.\n${ACCESS_HELP}`, true);
+        return null;
+      }
+      throw e;
+    }
+  }
+
   async handle(update) {
     const msg = update.message;
     if (!msg?.from || !msg?.chat) return;
-    const text = (msg.text || '').trim();
-    if (!text) return;
+    const text = (msg.text || msg.caption || '').trim();
+    const file = incomingFile(msg);
+    // Tin không có chữ và cũng không có file (sticker, join/leave…) -> bỏ qua.
+    if (!text && !file) return;
 
     // Bỏ qua tin nhắn tồn đọng từ trước khi bot khởi động: tránh việc restart
     // xong là hàng loạt lệnh cũ chạy lại.
@@ -117,6 +222,11 @@ class Bot {
     }
 
     const sess = this.session(chatId);
+
+    // Có file gửi lên -> lưu vào thư mục hiện tại của phiên. Caption (nếu có)
+    // KHÔNG được coi là lệnh, để khỏi vô tình chạy shell khi gửi kèm chú thích.
+    if (file) return this.saveIncoming(chatId, sess, file);
+
     const [cmd, arg] = splitCmd(text);
 
     switch (cmd) {
@@ -321,6 +431,271 @@ class Bot {
         return;
       }
 
+      case '/profile': {
+        const profiles = listChromeProfiles();
+        if (!profiles.length) {
+          return this.tg.send(chatId, 'Không đọc được danh sách profile Chrome (chưa cài Chrome, hoặc chưa mở lần nào?).');
+        }
+        if (!arg) {
+          const lines = profiles.map((pr, i) => {
+            const mark = pr.dir === sess.chromeProfile ? '▶' : ' ';
+            return `${mark} <b>${i + 1}.</b> ${esc(profileLabel(pr))}${pr.lastUsed ? ' · <i>dùng gần nhất</i>' : ''}`;
+          });
+          const cur = sess.chromeProfile
+            ? `<code>${esc(sess.chromeProfile)}</code>`
+            : '<i>chưa chọn — Chrome tự quyết cửa sổ nào</i>';
+          return this.tg.send(
+            chatId,
+            `<b>Profile Chrome</b> — đang dùng: ${cur}\n\n${lines.join('\n')}\n\n` +
+              'Chọn: <code>/profile &lt;số|tên|email&gt;</code> · bỏ chọn: <code>/profile off</code>',
+            true,
+          );
+        }
+        if (arg === 'off' || arg === 'none') {
+          sess.chromeProfile = '';
+          return this.tg.send(chatId, '🌐 Đã bỏ chọn profile — Chrome sẽ tự quyết cửa sổ nào.');
+        }
+        const picked = resolveProfile(profiles, arg);
+        if (!picked) {
+          return this.tg.send(chatId, `Không có profile nào khớp "${esc(arg)}". Gõ /profile để xem danh sách.`, true);
+        }
+        sess.chromeProfile = picked.dir;
+        return this.tg.send(chatId, `🌐 Profile Chrome: <b>${esc(profileLabel(picked))}</b>`, true);
+      }
+
+      // Mở URL hoặc app trên máy chạy bot. Cần phiên GUI (Aqua) — chạy qua
+      // ssh hay daemon không có session thì `open` sẽ báo lỗi.
+      case '/open': {
+        if (!arg) {
+          return this.tg.send(
+            chatId,
+            'Dùng: <code>/open &lt;url&gt;</code> hoặc <code>/open &lt;tên app&gt;</code>\n' +
+              'VD: <code>/open youtube.com</code> · <code>/open Google Chrome</code>',
+            true,
+          );
+        }
+        return this.execGuarded(chatId, sess, (signal) =>
+          runShell({ tg: this.tg, chatId, cfg: this.cfg, session: sess, cmdline: openCmd(arg, sess.chromeProfile), signal }),
+        );
+      }
+
+      case '/yt': {
+        // Không có từ khoá -> mở trang chủ.
+        if (!arg) {
+          await this.tg.send(chatId, '▶️ Mở YouTube');
+          return this.execGuarded(chatId, sess, (signal) =>
+            runShell({ tg: this.tg, chatId, cfg: this.cfg, session: sess, cmdline: chromeUrlCmd(HOME_URL, sess.chromeProfile), signal }),
+          );
+        }
+        // Có từ khoá -> tra videoId của kết quả đầu rồi mở thẳng trang phát,
+        // khỏi phải bấm chọn bằng tay trên trang kết quả.
+        return this.execGuarded(chatId, sess, async (signal) => {
+          let url;
+          try {
+            const v = await firstVideo(arg, signal);
+            url = watchUrl(v.id);
+            const meta = videoLabel(v);
+            await this.tg.send(
+              chatId,
+              `▶️ <b>${esc(v.title || arg)}</b>${meta ? `\n${esc(meta)}` : ''}`,
+              true,
+            );
+          } catch (e) {
+            // Bóc không được (YouTube đổi layout, mạng lỗi, bị huỷ) -> vẫn mở
+            // trang kết quả để việc không đứt hẳn.
+            if (signal.aborted) return;
+            url = searchUrl(arg);
+            await this.tg.send(
+              chatId,
+              `⚠️ Không lấy được bài đầu (${esc(e.message)}) — mở trang kết quả.`,
+              true,
+            );
+          }
+          await runShell({ tg: this.tg, chatId, cfg: this.cfg, session: sess, cmdline: chromeUrlCmd(url, sess.chromeProfile), signal });
+        });
+      }
+
+      case '/paste': {
+        return this.execGuarded(chatId, sess, async (signal) => {
+          const clip = await readClipboard(signal);
+          if (!clip.trim()) return this.tg.send(chatId, 'Clipboard đang trống.');
+          await this.tg.sendChunked(chatId, clip, true);
+        });
+      }
+
+      case '/copy': {
+        if (!arg) return this.tg.send(chatId, 'Dùng: /copy <text> — đẩy text lên clipboard của máy.');
+        return this.execGuarded(chatId, sess, async () => {
+          await writeClipboard(arg);
+          await this.tg.send(chatId, `📋 Đã copy ${arg.length} ký tự vào clipboard của máy.`);
+        });
+      }
+
+      case '/vol': {
+        return this.execGuarded(chatId, sess, async (signal) => {
+          if (arg) {
+            const n = Number(arg);
+            if (!Number.isFinite(n) || n < 0 || n > 100) {
+              return this.tg.send(chatId, 'Dùng: /vol <0-100>, hoặc /vol để xem mức hiện tại.');
+            }
+            await setVolume(n, signal);
+          }
+          const { volume, muted } = await getVolume(signal);
+          await this.tg.send(chatId, `🔊 Âm lượng: <b>${volume}</b>${muted ? ' · đang tắt tiếng' : ''}`, true);
+        });
+      }
+
+      case '/mute':
+      case '/unmute': {
+        return this.execGuarded(chatId, sess, async (signal) => {
+          const on = cmd === '/mute';
+          await setMuted(on, signal);
+          await this.tg.send(chatId, on ? '🔇 Đã tắt tiếng.' : '🔊 Đã bật tiếng.');
+        });
+      }
+
+      case '/status': {
+        return this.execGuarded(chatId, sess, async (signal) => {
+          const st = await sysStatus(signal);
+          const row = (k, v) => (v == null ? '' : `${k}: <b>${esc(String(v))}</b>\n`);
+          await this.tg.send(
+            chatId,
+            `<b>${esc(st.hostname)}</b>\n` +
+              row('🔋 Pin', st.battery) +
+              row('💾 Đĩa', st.disk) +
+              row('🔊 Âm lượng', st.volume == null ? null : `${st.volume}${st.muted ? ' (tắt tiếng)' : ''}`) +
+              row('📶 WiFi', st.ssid) +
+              row('🌐 IP', st.ip) +
+              row('🔗 Tailscale', st.tailscale) +
+              row('⏱️ Uptime', st.uptime) +
+              row('📈 Load', st.load) +
+              `📁 ${esc(sess.cwd)}`,
+            true,
+          );
+        });
+      }
+
+      case '/lock': {
+        return this.execGuarded(chatId, sess, async (signal) => {
+          await this.tg.send(chatId, '🔒 Đang khoá máy…');
+          await lockScreen(signal);
+        });
+      }
+
+      case '/sleep': {
+        return this.execGuarded(chatId, sess, async (signal) => {
+          // Gửi tin TRƯỚC khi ngủ: máy ngủ rồi thì không gửi được nữa.
+          await this.tg.send(chatId, '😴 Cho máy ngủ…');
+          await sleepNow(signal);
+        });
+      }
+
+      case '/awake': {
+        if (arg === 'off') {
+          if (!sess.caffeinatePid) return this.tg.send(chatId, 'Không có chế độ chống ngủ nào đang bật.');
+          const ok = stopCaffeinate(sess.caffeinatePid);
+          sess.caffeinatePid = null;
+          return this.tg.send(chatId, ok ? '💤 Đã tắt chống ngủ.' : 'Chống ngủ đã tự hết hạn trước đó.');
+        }
+        const mins = arg ? Number(arg) : 0;
+        if (arg && (!Number.isFinite(mins) || mins <= 0)) {
+          return this.tg.send(chatId, 'Dùng: /awake <số phút> · /awake (không giới hạn) · /awake off');
+        }
+        // Chỉ giữ 1 tiến trình cho mỗi phiên, tránh nuôi cả đàn caffeinate.
+        if (sess.caffeinatePid) stopCaffeinate(sess.caffeinatePid);
+        sess.caffeinatePid = startCaffeinate(mins);
+        return this.tg.send(
+          chatId,
+          mins > 0 ? `☕ Chống ngủ ${mins} phút (pid ${sess.caffeinatePid}).` : `☕ Chống ngủ đến khi /awake off (pid ${sess.caffeinatePid}).`,
+        );
+      }
+
+      case '/screenshot':
+      case '/ss': {
+        return this.execGuarded(chatId, sess, async (signal) => {
+          // "full" -> PNG gửi dạng document, không bị Telegram nén lại.
+          const asDoc = /^(full|doc)$/i.test(arg);
+          const pick = /^\d+$/.test(arg) ? Number(arg) : 0;
+          const total = await countDisplays(signal);
+          if (pick && (pick < 1 || pick > total)) {
+            return this.tg.send(chatId, `Máy này có ${total} màn hình. Dùng /ss 1…${total}, hoặc /ss để chụp hết.`);
+          }
+          const targets = pick ? [pick] : Array.from({ length: total }, (_, i) => i + 1);
+          for (const d of targets) {
+            const file = await capture({ display: d, jpeg: !asDoc, signal });
+            try {
+              const cap = total > 1 ? `🖼️ Màn hình ${d}/${total}` : '🖼️ Màn hình';
+              if (asDoc) await this.tg.sendDocument(chatId, file);
+              else await this.tg.sendPhoto(chatId, file, cap);
+            } finally {
+              await fsp.unlink(file).catch(() => {});
+            }
+          }
+        });
+      }
+
+      case '/pause':
+      case '/play': {
+        return this.execGuarded(chatId, sess, async (signal) => {
+          const ok = await this.ytAction(chatId, async () => {
+            await togglePlay(signal);
+            return true;
+          });
+          // "k" là phím ĐẢO trạng thái nên không tự biết chiều nào. Đã thử suy
+          // ra bằng power assertion "Playing audio" của Chrome nhưng nó nhả trễ
+          // vài giây -> báo sai chiều. Thà báo trung tính còn hơn báo sai.
+          if (ok) await this.tg.send(chatId, '⏯️ Đã đảo phát/tạm dừng.');
+        });
+      }
+
+      case '/next': {
+        return this.execGuarded(chatId, sess, async (signal) => {
+          const before = await this.ytAction(chatId, () => currentYoutubeUrl(signal));
+          if (before == null) return;
+          const ok = await this.ytAction(chatId, async () => {
+            await nextVideo(signal);
+            return true;
+          });
+          if (!ok) return;
+          // Chờ YouTube đổi URL; không đổi thì gần như chắc là video lẻ.
+          let after = before;
+          for (let i = 0; i < 8 && after === before; i++) {
+            await sleep(1000);
+            after = await currentYoutubeUrl(signal).catch(() => after);
+          }
+          await this.tg.send(
+            chatId,
+            after !== before
+              ? '⏭️ Đã chuyển bài tiếp theo.'
+              : '⚠️ Không đổi bài — video lẻ không có bài tiếp. Mở bằng playlist/mix thì /next mới có tác dụng.',
+          );
+        });
+      }
+
+      case '/ytclose': {
+        return this.execGuarded(chatId, sess, async (signal) => {
+          const n = await this.ytAction(chatId, () => closeYoutubeTabs(signal));
+          if (n == null) return;
+          await this.tg.send(chatId, n > 0 ? `✖️ Đã đóng ${n} tab YouTube.` : 'Không có tab YouTube nào đang mở.');
+        });
+      }
+
+      case '/quit': {
+        if (!arg) return this.tg.send(chatId, 'Dùng: /quit <tên app>');
+        // Quit "tử tế" qua AppleScript để app kịp lưu, khác hẳn kill -9.
+        const script = `quit app "${arg.replaceAll('"', '')}"`;
+        return this.execGuarded(chatId, sess, (signal) =>
+          runShell({
+            tg: this.tg,
+            chatId,
+            cfg: this.cfg,
+            session: sess,
+            cmdline: `osascript -e ${shellQuote(script)}`,
+            signal,
+          }),
+        );
+      }
+
       case '/sh':
         if (!arg) return this.tg.send(chatId, 'Dùng: /sh <lệnh>');
         return this.execGuarded(chatId, sess, (signal) =>
@@ -374,6 +749,7 @@ class Bot {
     return `<b>telegram-terminal</b> @ <b>${esc(this.hostname)}</b>
 
 Gửi bất kỳ dòng nào = chạy lệnh shell (giữ thư mục giữa các lệnh).
+Gửi file/ảnh vào đây = lưu xuống thư mục hiện tại của máy.
 
 <b>Lệnh:</b>
 /sh &lt;lệnh&gt; — chạy shell (kể cả khi đang ở chế độ claude)
@@ -387,6 +763,20 @@ Gửi bất kỳ dòng nào = chạy lệnh shell (giữ thư mục giữa các 
 /perm &lt;ask|edits|all&gt; — mức quyền Claude cho cả phiên
 /trace &lt;on|off&gt; — xem Claude đang gọi tool gì
 /get &lt;file&gt; — tải file về Telegram
+/open &lt;url|app&gt; — mở URL trong browser, hoặc mở app
+/yt &lt;từ khoá&gt; — phát luôn bài đầu tiên (bỏ trống = trang chủ)
+/ss [số|full] — chụp màn hình (bỏ trống = chụp hết, full = PNG gốc)
+/paste — lấy clipboard của máy về chat
+/copy &lt;text&gt; — đẩy text lên clipboard của máy
+/vol [0-100] · /mute · /unmute — âm lượng
+/status — pin, đĩa, wifi, IP, uptime
+/lock · /sleep — khoá máy · cho máy ngủ
+/awake [phút] · /awake off — chống ngủ
+/pause · /play — tạm dừng / phát lại video YouTube
+/next — bài tiếp theo
+/ytclose — đóng mọi tab YouTube
+/quit &lt;app&gt; — đóng app
+/profile &lt;số|tên&gt; — chọn profile Chrome cho /open &amp; /yt
 /mode — xem chế độ hiện tại
 /pwd — thư mục hiện tại
 /cancel · /stop — huỷ lệnh đang chạy
@@ -416,7 +806,7 @@ Shell: <code>${esc(this.cfg.shell)}</code> · Claude: ${claudeLine}`;
         updates = await this.tg.getUpdates(offset);
       } catch (e) {
         if (this.stopping) return;
-        console.error('getUpdates:', e.message);
+        console.error('getUpdates:', netError(e));
         await sleep(3000);
         continue;
       }
@@ -428,7 +818,17 @@ Shell: <code>${esc(this.cfg.shell)}</code> · Claude: ${claudeLine}`;
   }
 }
 
+// Node bật Happy Eyeballs mặc định và chỉ cho MỖI địa chỉ 250ms để bắt tay TCP.
+// api.telegram.org đặt ở châu Âu: RTT thực ~220ms, chỉ cần jitter là quá hạn ->
+// undici báo ETIMEDOUT, nổi lên thành "fetch failed" khoảng 1/4 số lần gọi.
+// Máy có IPv6 route chết (Tailscale, VPN) càng dễ gặp vì tốn thêm một lượt thử.
+function tuneConnectTimeout() {
+  const ms = Number(process.env.TT_CONNECT_ATTEMPT_TIMEOUT) || 5000;
+  net.setDefaultAutoSelectFamilyAttemptTimeout?.(ms);
+}
+
 function main() {
+  tuneConnectTimeout();
   const { values } = parseArgs({
     options: { config: { type: 'string', short: 'c', default: '' } },
     allowPositionals: false,

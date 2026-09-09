@@ -8,5 +8,6 @@
   "command_timeout_seconds": 0,
   "claude_enabled": true,
   "claude_bin": "claude",
-  "claude_args": []
+  "claude_args": [],
+  "chrome_profile": ""
 }

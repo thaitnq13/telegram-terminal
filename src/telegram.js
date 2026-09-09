@@ -4,8 +4,22 @@ import path from 'node:path';
 
 export const TG_HARD_LIMIT = 4096; // giới hạn cứng 1 tin nhắn Telegram
 const MAX_DOC_BYTES = 50 * 1024 * 1024; // giới hạn sendDocument của Bot API
+const MAX_PHOTO_BYTES = 10 * 1024 * 1024; // giới hạn sendPhoto của Bot API
+const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024; // giới hạn getFile của Bot API
+export { MAX_DOWNLOAD_BYTES };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// `fetch` của Node chỉ nói "fetch failed" — nguyên nhân thật (ETIMEDOUT,
+// ENOTFOUND, ECONNRESET…) nằm ở e.cause. Không bóc ra thì log vô dụng.
+export function netError(e) {
+  let out = e.message;
+  for (let c = e.cause, d = 0; c && d < 4; c = c.cause, d++) {
+    const bit = [c.code, c.message].filter(Boolean).join(' ');
+    if (bit && !out.includes(bit)) out += ` <- ${bit}`;
+  }
+  return out;
+}
 
 export const htmlEscape = (s) =>
   s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -102,7 +116,7 @@ export class Telegram {
       try {
         res = await this.#post('sendMessage', params);
       } catch (e) {
-        console.error('send:', e.message);
+        console.error('send:', netError(e));
         await sleep(1000);
         continue;
       }
@@ -148,6 +162,42 @@ export class Telegram {
         await this.send(chatId, c, false);
       }
     }
+  }
+
+  // Lấy đường dẫn nội bộ của file người dùng gửi lên. Bot API chỉ cho tải file
+  // <= 20MB, và trả lỗi rõ ràng nếu quá — cứ để lỗi đó nổi lên.
+  async getFile(fileId) {
+    const res = await this.#post('getFile', { file_id: String(fileId) });
+    const body = await res.json();
+    if (!body.ok) throw new Error(body.description || `telegram ${res.status}`);
+    return body.result;
+  }
+
+  // Tải file về đĩa. `filePath` là field file_path do getFile trả về.
+  async downloadFile(filePath, destPath) {
+    const res = await fetch(`${API_BASE}/file/bot${this.token}/${filePath}`);
+    if (!res.ok) throw new Error(`tải file: telegram ${res.status}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    await fs.writeFile(destPath, buf);
+    return buf.length;
+  }
+
+  // Gửi ảnh dạng photo (hiện inline trong chat). Telegram sẽ nén lại; muốn giữ
+  // nguyên chất lượng thì dùng sendDocument.
+  async sendPhoto(chatId, filePath, caption = '') {
+    const stat = await fs.stat(filePath);
+    if (stat.size > MAX_PHOTO_BYTES) {
+      // Quá cỡ photo nhưng vẫn trong cỡ document -> gửi kiểu document thay vì
+      // để người dùng mất trắng cái ảnh.
+      return this.sendDocument(chatId, filePath);
+    }
+    const data = await fs.readFile(filePath);
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    if (caption) form.append('caption', caption);
+    form.append('photo', new Blob([data]), path.basename(filePath));
+    const res = await fetch(this.api('sendPhoto'), { method: 'POST', body: form });
+    if (!res.ok) throw new Error(`telegram ${res.status}: ${await res.text()}`);
   }
 
   async sendDocument(chatId, filePath) {

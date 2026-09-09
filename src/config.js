@@ -55,6 +55,7 @@ export function loadConfig(cfgPath) {
   }
   if (env.TT_TIMEOUT) c.command_timeout_seconds = Number(env.TT_TIMEOUT);
   if (env.TT_CLAUDE_PERM) c.claude_permission_mode = env.TT_CLAUDE_PERM;
+  if (env.TT_CHROME_PROFILE) c.chrome_profile = env.TT_CHROME_PROFILE;
 
   const startDir = expandHome(c.start_dir) || os.homedir();
   // Giá trị rác (chữ, âm, NaN) -> coi như không giới hạn, đừng để NaN lọt xuống.
@@ -81,6 +82,8 @@ export function loadConfig(cfgPath) {
     claudePermissionMode: PERM_LEVELS.includes(c.claude_permission_mode)
       ? c.claude_permission_mode
       : 'ask',
+    // Thư mục profile Chrome ('Default', 'Profile 1'…) cho /open & /yt. Rỗng = để Chrome tự quyết.
+    chromeProfile: typeof c.chrome_profile === 'string' ? c.chrome_profile : '',
     commandTimeout: Number.isFinite(timeout) && timeout > 0 ? timeout : 0, // giây, 0 = không giới hạn
   };
 }
