@@ -81,7 +81,7 @@ export class Telegram {
     const qs = new URLSearchParams({
       timeout: '50',
       offset: String(offset),
-      allowed_updates: '["message"]',
+      allowed_updates: '["message","callback_query"]',
     });
     const res = await fetch(`${this.api('getUpdates')}?${qs}`, {
       signal: AbortSignal.timeout(70_000),
@@ -139,6 +139,62 @@ export class Telegram {
         return;
       }
       return;
+    }
+  }
+
+  // Gửi tin kèm nút bấm. `buttons` là mảng các hàng, mỗi hàng là mảng
+  // [{ text, data }] — `data` về lại qua callback_query.data.
+  //
+  // Telegram giới hạn callback_data 64 BYTE, nên data phải ngắn: dùng mã như
+  // "y:all" chứ đừng nhồi cả prompt vào.
+  async sendButtons(chatId, text, buttons, html = true) {
+    const markup = {
+      inline_keyboard: buttons.map((row) => row.map((b) => ({ text: b.text, callback_data: b.data }))),
+    };
+    for (const row of markup.inline_keyboard) {
+      for (const b of row) {
+        if (Buffer.byteLength(b.callback_data) > 64) throw new Error(`callback_data quá 64 byte: ${b.callback_data}`);
+      }
+    }
+    const params = {
+      chat_id: String(chatId),
+      text,
+      disable_web_page_preview: 'true',
+      reply_markup: JSON.stringify(markup),
+    };
+    if (html) params.parse_mode = 'HTML';
+    const res = await this.#post('sendMessage', params);
+    if (res.status >= 400) {
+      // Nút hỏng thì vẫn phải để người dùng thấy nội dung.
+      console.error(`sendButtons ${res.status}: ${await res.text().catch(() => '')}`);
+      return this.send(chatId, htmlToPlain(text), false);
+    }
+  }
+
+  // Tắt spinner trên nút vừa bấm. Không gọi thì Telegram để nút xoay ~30s và
+  // người dùng tưởng bot treo.
+  async answerCallback(id, text = '') {
+    try {
+      await this.#post('answerCallbackQuery', { callback_query_id: String(id), text });
+    } catch (e) {
+      console.error('answerCallback:', netError(e));
+    }
+  }
+
+  // Sửa lại tin đã gửi, đồng thời bỏ nút — chống bấm hai lần.
+  async editText(chatId, messageId, text, html = true) {
+    const params = {
+      chat_id: String(chatId),
+      message_id: String(messageId),
+      text,
+      disable_web_page_preview: 'true',
+      reply_markup: JSON.stringify({ inline_keyboard: [] }),
+    };
+    if (html) params.parse_mode = 'HTML';
+    try {
+      await this.#post('editMessageText', params);
+    } catch (e) {
+      console.error('editText:', netError(e));
     }
   }
 

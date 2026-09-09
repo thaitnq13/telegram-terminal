@@ -190,14 +190,20 @@ export async function runClaude({ tg, chatId, cfg, session, prompt, signal, perm
     await tg.send(chatId, '✓ (Claude không trả về nội dung)', false);
   }
 
-  // Bị chặn quyền -> nói thẳng cách xử lý, khỏi phải đoán.
+  // Bị chặn quyền -> đưa nút bấm ngay, khỏi phải gõ /yes. Vẫn nhắc lệnh gõ tay
+  // vì nút có thể hỏng (Telegram cũ, bot bị restart giữa lúc chờ).
   if (trace.denied.length && !signal.aborted) {
     const names = [...new Set(trace.denied)].join(', ');
-    await tg.send(
+    await tg.sendButtons(
       chatId,
-      `⛔ Claude bị chặn ở: <b>${names}</b>\n` +
-        'Gõ <code>/yes</code> để duyệt và chạy lại · <code>/yes all</code> nếu là lệnh git ghi.',
-      true,
+      `⛔ Claude bị chặn ở: <b>${names}</b>\n\nDuyệt rồi chạy lại prompt vừa rồi?`,
+      [
+        [
+          { text: '✅ Duyệt sửa file & lệnh', data: 'y:edits' },
+          { text: '⚠️ Duyệt tất cả', data: 'y:all' },
+        ],
+        [{ text: '✖️ Thôi', data: 'y:no' }],
+      ],
     );
   }
 

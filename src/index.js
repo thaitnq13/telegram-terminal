@@ -148,6 +148,68 @@ class Bot {
     }
   }
 
+  // "Duyệt" = chạy lại ĐÚNG prompt vừa rồi với quyền cao hơn, chỉ cho lượt này.
+  // Headless không hỏi giữa lúc chạy được, nên đây là chỗ bạn nói "yes".
+  // Dùng chung cho lệnh /yes gõ tay và nút bấm.
+  async approveAndRerun(chatId, sess, level) {
+    if (!this.cfg.claudeEnabled) {
+      return this.tg.send(chatId, 'Claude chưa được bật trong cấu hình (claude_enabled=false).');
+    }
+    if (!sess.lastPrompt) {
+      return this.tg.send(chatId, 'Chưa có prompt nào để chạy lại. Gửi prompt cho Claude trước đã.');
+    }
+    await this.tg.send(
+      chatId,
+      `👍 Chạy lại với quyền <b>${level}</b>:\n<i>${esc(sess.lastPrompt.slice(0, 90))}</i>`,
+      true,
+    );
+    return this.execGuarded(chatId, sess, (signal) =>
+      runClaude({
+        tg: this.tg,
+        chatId,
+        cfg: this.cfg,
+        session: sess,
+        prompt: sess.lastPrompt,
+        signal,
+        permMode: level,
+      }),
+    );
+  }
+
+  // Người dùng bấm nút. Phải answerCallback SỚM và luôn luôn, kể cả khi từ chối:
+  // không gọi thì Telegram để nút xoay ~30s và trông như bot treo.
+  async handleCallback(cb) {
+    const chatId = cb.message?.chat?.id;
+    const userId = cb.from?.id;
+    if (chatId == null || userId == null) return;
+
+    if (!this.cfg.allowedUserIds.has(userId)) {
+      console.log(`từ chối callback từ user ${userId} (@${cb.from.username || '?'})`);
+      return this.tg.answerCallback(cb.id, 'Bạn không có quyền dùng bot này.');
+    }
+
+    const data = String(cb.data || '');
+    const sess = this.session(chatId);
+
+    if (data === 'y:no') {
+      await this.tg.answerCallback(cb.id, 'Đã bỏ qua');
+      return this.tg.editText(chatId, cb.message.message_id, '✖️ Đã bỏ qua yêu cầu quyền.');
+    }
+    if (data === 'y:edits' || data === 'y:all') {
+      const level = data === 'y:all' ? 'all' : 'edits';
+      await this.tg.answerCallback(cb.id, level === 'all' ? 'Duyệt tất cả' : 'Đã duyệt');
+      // Bỏ nút ngay để không bấm được lần hai trong lúc đang chạy lại.
+      await this.tg.editText(
+        chatId,
+        cb.message.message_id,
+        `⛔→✅ Đã duyệt ở mức <b>${level}</b>.`,
+      );
+      return this.approveAndRerun(chatId, sess, level);
+    }
+
+    await this.tg.answerCallback(cb.id, 'Nút này đã hết hiệu lực.');
+  }
+
   async saveIncoming(chatId, sess, file) {
     return this.execGuarded(chatId, sess, async () => {
       let info;
@@ -392,33 +454,8 @@ class Bot {
       }
 
       case '/yes':
-      case '/y': {
-        if (!this.cfg.claudeEnabled) {
-          return this.tg.send(chatId, 'Claude chưa được bật trong cấu hình (claude_enabled=false).');
-        }
-        if (!sess.lastPrompt) {
-          return this.tg.send(chatId, 'Chưa có prompt nào để chạy lại. Gửi prompt cho Claude trước đã.');
-        }
-        // "Duyệt" = chạy lại ĐÚNG prompt vừa rồi với quyền cao hơn. Headless
-        // không hỏi được, nên đây là chỗ bạn nói "yes" — chỉ cho lượt này.
-        const once = arg === 'all' ? 'all' : 'edits';
-        await this.tg.send(
-          chatId,
-          `👍 Chạy lại với quyền <b>${once}</b>:\n<i>${esc(sess.lastPrompt.slice(0, 90))}</i>`,
-          true,
-        );
-        return this.execGuarded(chatId, sess, (signal) =>
-          runClaude({
-            tg: this.tg,
-            chatId,
-            cfg: this.cfg,
-            session: sess,
-            prompt: sess.lastPrompt,
-            signal,
-            permMode: once,
-          }),
-        );
-      }
+      case '/y':
+        return this.approveAndRerun(chatId, sess, arg === 'all' ? 'all' : 'edits');
 
       case '/get': {
         if (!arg) return this.tg.send(chatId, 'Dùng: /get <đường dẫn file>');
@@ -812,7 +849,11 @@ Shell: <code>${esc(this.cfg.shell)}</code> · Claude: ${claudeLine}`;
       }
       for (const u of updates) {
         if (u.update_id >= offset) offset = u.update_id + 1;
-        this.handle(u).catch((e) => console.error('handle:', e));
+        if (u.callback_query) {
+          this.handleCallback(u.callback_query).catch((e) => console.error('callback:', e));
+        } else {
+          this.handle(u).catch((e) => console.error('handle:', e));
+        }
       }
     }
   }
