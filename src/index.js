@@ -11,8 +11,9 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { loadConfig } from './config.js';
 import { Telegram, netError } from './telegram.js';
-import { runShell, runClaude, shellQuote } from './runner.js';
+import { runShell, runClaude, shellQuote, claudeStop } from './runner.js';
 import { listSessions } from './sessions.js';
+import { startAgent, listAgents, stopAgent, removeAgent, lastAnswer, STATE_ICON, isFinished } from './bgagents.js';
 import { listChromeProfiles, resolveProfile, chromeUrlCmd, profileLabel } from './chrome.js';
 import { firstVideo, videoLabel, watchUrl, searchUrl, HOME_URL } from './youtube.js';
 import { capture, countDisplays, SCREEN_PERM_HELP } from './screenshot.js';
@@ -96,6 +97,8 @@ class Bot {
     this.hostname = os.hostname();
     this.startedAt = Math.floor(Date.now() / 1000);
     this.stopping = false;
+    // id phiên nền -> { chatId, state } để báo kết quả về đúng chat khi xong.
+    this.watched = new Map();
   }
 
   session(chatId) {
@@ -151,7 +154,7 @@ class Bot {
   // "Duyệt" = chạy lại ĐÚNG prompt vừa rồi với quyền cao hơn, chỉ cho lượt này.
   // Headless không hỏi giữa lúc chạy được, nên đây là chỗ bạn nói "yes".
   // Dùng chung cho lệnh /yes gõ tay và nút bấm.
-  async approveAndRerun(chatId, sess, level) {
+  async approveAndRerun(chatId, sess, level, fork = false) {
     if (!this.cfg.claudeEnabled) {
       return this.tg.send(chatId, 'Claude chưa được bật trong cấu hình (claude_enabled=false).');
     }
@@ -172,6 +175,7 @@ class Bot {
         prompt: sess.lastPrompt,
         signal,
         permMode: level,
+        fork,
       }),
     );
   }
@@ -190,6 +194,38 @@ class Bot {
 
     const data = String(cb.data || '');
     const sess = this.session(chatId);
+
+    // --- xử lý xung đột với background session ---
+    if (data === 'f:fork' || data === 'f:new' || data.startsWith('f:stop:')) {
+      if (!sess.lastPrompt) {
+        await this.tg.answerCallback(cb.id, 'Không còn prompt để chạy lại');
+        return this.tg.editText(chatId, cb.message.message_id, 'Phiên đã mất prompt cũ (bot khởi động lại?). Gửi lại prompt.');
+      }
+      if (data === 'f:fork') {
+        await this.tg.answerCallback(cb.id, 'Tách bản copy');
+        await this.tg.editText(chatId, cb.message.message_id, '🍴 Tách một bản copy của hội thoại rồi chạy lại.');
+        return this.approveAndRerun(chatId, sess, sess.permMode, true);
+      }
+      if (data === 'f:new') {
+        await this.tg.answerCallback(cb.id, 'Hội thoại mới');
+        sess.claudeStarted = false;
+        sess.claudeSessionId = null;
+        await this.tg.editText(chatId, cb.message.message_id, '🆕 Bắt đầu hội thoại mới rồi chạy lại.');
+        return this.approveAndRerun(chatId, sess, sess.permMode);
+      }
+      const bgId = data.slice('f:stop:'.length);
+      await this.tg.answerCallback(cb.id, `Dừng ${bgId}`);
+      const r = await claudeStop(this.cfg, bgId);
+      if (!r.ok) {
+        return this.tg.editText(
+          chatId,
+          cb.message.message_id,
+          `⚠️ Không dừng được <code>${esc(bgId)}</code>:\n${esc(r.out.slice(0, 300))}`,
+        );
+      }
+      await this.tg.editText(chatId, cb.message.message_id, `🛑 Đã dừng <code>${esc(bgId)}</code>, chạy lại.`);
+      return this.approveAndRerun(chatId, sess, sess.permMode);
+    }
 
     if (data === 'y:no') {
       await this.tg.answerCallback(cb.id, 'Đã bỏ qua');
@@ -647,6 +683,91 @@ class Bot {
         );
       }
 
+      // Chạy Claude song song: bắn việc rồi trả về ngay, KHÔNG giữ khoá của phiên.
+      case '/bg': {
+        if (!this.cfg.claudeEnabled) {
+          return this.tg.send(chatId, 'Claude chưa được bật trong cấu hình (claude_enabled=false).');
+        }
+        if (!arg) {
+          return this.tg.send(
+            chatId,
+            'Dùng: <code>/bg &lt;việc cần làm&gt;</code> — chạy nền, trả về ngay.\n' +
+              'Đang nối phiên nào (sau <code>/c</code> hoặc <code>/resume</code>) thì /bg đưa ' +
+              'CHÍNH phiên đó vào chạy nền, giữ nguyên ngữ cảnh. Muốn phiên mới: <code>/newchat</code> trước.\n' +
+              'Việc chạy trong thư mục hiện tại, nên muốn song song mà không đạp lên nhau thì ' +
+              '<code>cd</code> sang worktree khác trước mỗi lần /bg.\n' +
+              'Xem: <code>/agents</code> · kết quả: <code>/result &lt;id&gt;</code>',
+            true,
+          );
+        }
+        // Có phiên đang nối (sau /c hoặc /resume) -> đưa CHÍNH phiên đó vào
+        // chạy nền, giữ nguyên ngữ cảnh. Muốn phiên mới thì /newchat trước.
+        const resumeId = sess.claudeSessionId || '';
+        const r = await startAgent(this.cfg, sess.cwd, arg, resumeId);
+        if (r.error) return this.tg.send(chatId, `⚠️ Không bắn được việc: ${esc(r.error)}`, true);
+        // Nhớ ai bắn việc gì để báo kết quả về đúng chat khi xong.
+        this.watched.set(r.id, { chatId, state: null });
+        // Nói rõ đang nối phiên cũ hay mở phiên mới — đừng để phải đoán.
+        const named = sess.sessionList.find((x) => x.id === resumeId);
+        const how = !resumeId
+          ? '🆕 phiên mới'
+          : r.copy
+            ? `🍴 bản copy của <code>${esc(resumeId.slice(0, 8))}</code> (ngữ cảnh vẫn giữ)`
+            : `🔗 nối tiếp ${named?.title ? `🏷️ <b>${esc(named.title)}</b>` : `<code>${esc(resumeId.slice(0, 8))}</code>`}`;
+        return this.tg.send(
+          chatId,
+          `🚀 Đã bắn nền <code>${esc(r.id)}</code> · ${how}\n📁 ${esc(sess.cwd)}\n<i>${esc(arg.slice(0, 120))}</i>\n\n` +
+            'Bot sẽ báo khi xong. <code>/agents</code> để xem, <code>/result ' + esc(r.id) + '</code> để lấy kết quả.',
+          true,
+        );
+      }
+
+      case '/agents': {
+        const { agents, error } = await listAgents(this.cfg);
+        if (error) return this.tg.send(chatId, `⚠️ ${esc(error)}`, true);
+        if (!agents.length) return this.tg.send(chatId, 'Không có phiên nền nào. Bắn việc bằng /bg <việc>.');
+        const lines = agents.map((a) => {
+          const ic = STATE_ICON[a.state] || '•';
+          const dir = path.basename(a.cwd || '');
+          return `${ic} <code>${esc(a.id)}</code> · ${esc(String(a.state))} · 📁${esc(dir)}\n   <i>${esc(String(a.name || '').slice(0, 60))}</i>`;
+        });
+        return this.tg.send(
+          chatId,
+          `<b>${agents.length} phiên nền</b>\n${lines.join('\n')}\n\n<code>/result &lt;id&gt;</code> · <code>/stopagent &lt;id&gt;</code>`,
+          true,
+        );
+      }
+
+      case '/result': {
+        if (!arg) return this.tg.send(chatId, 'Dùng: /result <id> — lấy câu trả lời cuối của phiên nền.');
+        const { agents, error } = await listAgents(this.cfg);
+        if (error) return this.tg.send(chatId, `⚠️ ${esc(error)}`, true);
+        const a = agents.find((x) => x.id === arg || x.id.startsWith(arg));
+        if (!a) return this.tg.send(chatId, `Không thấy phiên nền <code>${esc(arg)}</code>. Gõ /agents để xem.`, true);
+        const txt = lastAnswer(a.cwd, a.sessionId);
+        if (!txt) {
+          return this.tg.send(
+            chatId,
+            `${STATE_ICON[a.state] || '•'} <code>${esc(a.id)}</code> · ${esc(String(a.state))} — chưa có câu trả lời nào trong transcript.`,
+            true,
+          );
+        }
+        await this.tg.send(chatId, `${STATE_ICON[a.state] || '•'} <code>${esc(a.id)}</code> · ${esc(String(a.state))}`, true);
+        return this.tg.sendChunked(chatId, txt, false);
+      }
+
+      case '/stopagent': {
+        if (!arg) return this.tg.send(chatId, 'Dùng: /stopagent <id> · /stopagent <id> rm (xoá hẳn)');
+        const [id, sub] = arg.split(/\s+/);
+        const r = sub === 'rm' ? await removeAgent(this.cfg, id) : await stopAgent(this.cfg, id);
+        this.watched.delete(id);
+        return this.tg.send(
+          chatId,
+          r.ok ? `🛑 ${esc(r.out || id)}` : `⚠️ ${esc(r.out.slice(0, 300))}`,
+          true,
+        );
+      }
+
       case '/screenshot':
       case '/ss': {
         return this.execGuarded(chatId, sess, async (signal) => {
@@ -807,6 +928,10 @@ Gửi file/ảnh vào đây = lưu xuống thư mục hiện tại của máy.
 /copy &lt;text&gt; — đẩy text lên clipboard của máy
 /vol [0-100] · /mute · /unmute — âm lượng
 /status — pin, đĩa, wifi, IP, uptime
+/bg &lt;việc&gt; — chạy nền: nối phiên đang mở, hoặc /newchat để mở phiên mới
+/agents — xem các phiên nền &amp; trạng thái
+/result &lt;id&gt; — lấy câu trả lời của phiên nền
+/stopagent &lt;id&gt; [rm] — dừng (hoặc xoá) phiên nền
 /lock · /sleep — khoá máy · cho máy ngủ
 /awake [phút] · /awake off — chống ngủ
 /pause · /play — tạm dừng / phát lại video YouTube
@@ -824,6 +949,50 @@ Gửi file/ảnh vào đây = lưu xuống thư mục hiện tại của máy.
 Shell: <code>${esc(this.cfg.shell)}</code> · Claude: ${claudeLine}`;
   }
 
+  // Theo dõi các phiên nền do bot bắn ra và báo khi chúng xong hoặc bị chặn.
+  // Chỉ gọi `claude agents` khi thực sự có việc đang theo dõi — đừng gọi mỗi 20s
+  // suốt ngày chỉ để nhận về danh sách rỗng.
+  async watchAgents() {
+    const POLL_MS = 20_000;
+    while (!this.stopping) {
+      await sleep(POLL_MS);
+      if (this.stopping || this.watched.size === 0) continue;
+      try {
+        const { agents, error } = await listAgents(this.cfg);
+        if (error) continue; // lỗi tạm -> thử lại lượt sau, đừng spam người dùng
+        for (const [id, info] of [...this.watched]) {
+          const a = agents.find((x) => x.id === id);
+          if (!a) {
+            // Bị xoá ngoài bot (claude rm) -> thôi theo dõi, không báo gì.
+            this.watched.delete(id);
+            continue;
+          }
+          if (a.state === info.state) continue;
+          info.state = a.state;
+          if (isFinished(a.state)) {
+            this.watched.delete(id);
+            const txt = lastAnswer(a.cwd, a.sessionId);
+            await this.tg.send(
+              info.chatId,
+              `${STATE_ICON[a.state] || '•'} Phiên nền <code>${esc(id)}</code> ${a.state === 'done' ? 'đã xong' : 'lỗi'}\n<i>${esc(String(a.name || '').slice(0, 80))}</i>`,
+              true,
+            );
+            if (txt) await this.tg.sendChunked(info.chatId, txt, false);
+          } else if (a.state === 'blocked') {
+            await this.tg.send(
+              info.chatId,
+              `⏸️ Phiên nền <code>${esc(id)}</code> đang chờ bạn (blocked).\n` +
+                `Mở bằng <code>claude attach ${esc(id)}</code> trên máy, hoặc <code>/stopagent ${esc(id)}</code>.`,
+              true,
+            );
+          }
+        }
+      } catch (e) {
+        console.error('watchAgents:', e.message);
+      }
+    }
+  }
+
   async run() {
     for (const sig of ['SIGINT', 'SIGTERM']) {
       process.on(sig, () => {
@@ -836,6 +1005,7 @@ Shell: <code>${esc(this.cfg.shell)}</code> · Claude: ${claudeLine}`;
         setTimeout(() => process.exit(0), 500);
       });
     }
+    this.watchAgents().catch((e) => console.error('watchAgents:', e));
     let offset = 0;
     while (!this.stopping) {
       let updates;

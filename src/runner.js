@@ -8,8 +8,26 @@ import crypto from 'node:crypto';
 import { Flusher } from './stream.js';
 import { childEnv, PERM_FLAG } from './config.js';
 import { ClaudeTrace } from './claudeStream.js';
+import { htmlEscape } from './telegram.js';
 
 export const shellQuote = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`;
+
+// Claude báo phiên đang bị background session giữ. Bắt cả session id và id nền
+// vì id nền mới là thứ `claude stop` cần.
+const BG_BUSY_RE =
+  /Session ([0-9a-f-]{8,}) is running as a background session \(([0-9a-z]+)\)/i;
+
+// Dừng một background session để giải phóng hội thoại.
+export function claudeStop(cfg, id) {
+  return new Promise((resolve) => {
+    const c = spawn(cfg.claudeBin, ['stop', id], { env: childEnv(cfg), stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    c.stdout.on('data', (d) => (out += d));
+    c.stderr.on('data', (d) => (out += d));
+    c.on('error', (e) => resolve({ ok: false, out: e.message }));
+    c.on('close', (code) => resolve({ ok: code === 0, out: out.trim() }));
+  });
+}
 
 // Sau khi tiến trình thoát, chờ nốt pipe bao lâu trước khi chốt kết quả.
 const EXIT_GRACE_MS = 1500;
@@ -138,7 +156,7 @@ export async function runShell({ tg, chatId, cfg, session, cmdline, signal }) {
 }
 
 // Chạy Claude Code ở chế độ headless (`claude -p`), giữ mạch hội thoại bằng --continue.
-export async function runClaude({ tg, chatId, cfg, session, prompt, signal, permMode }) {
+export async function runClaude({ tg, chatId, cfg, session, prompt, signal, permMode, fork }) {
   // permMode: mức quyền dùng RIÊNG cho lượt này (lệnh /yes). Không có thì lấy
   // mức của phiên.
   const level = permMode || session.permMode || cfg.claudePermissionMode;
@@ -150,6 +168,9 @@ export async function runClaude({ tg, chatId, cfg, session, prompt, signal, perm
   // (nối phiên gần nhất của thư mục hiện tại).
   if (session.claudeSessionId) args.push('--resume', session.claudeSessionId);
   else if (session.claudeStarted) args.push('--continue');
+  // Phiên đích đang bị một background session giữ -> tách ra một bản copy thay
+  // vì đâm vào nhau. Fork sinh ID MỚI, nên phải lưu lại ID mà stream trả về.
+  if (fork && (session.claudeSessionId || session.claudeStarted)) args.push('--fork-session');
   args.push(...cfg.claudeArgs);
 
   const child = spawn(cfg.claudeBin, args, {
@@ -172,6 +193,12 @@ export async function runClaude({ tg, chatId, cfg, session, prompt, signal, perm
   // hỏng (chưa đăng nhập, sai bin, bị huỷ) mà đánh dấu thì lần sau `--continue`
   // sẽ trỏ vào một phiên không tồn tại và hỏng luôn từ đó về sau.
   if (!error && !signal.aborted && exitCode === 0) session.claudeStarted = true;
+  // Bám đúng phiên mà Claude thực sự dùng. Không làm việc này thì --continue sẽ
+  // tự chọn phiên MỚI NHẤT trong thư mục ở lượt sau — có thể là phiên của một
+  // background agent, và ta lại đâm vào nó.
+  if (trace.sessionId && exitCode === 0 && !signal.aborted) {
+    session.claudeSessionId = trace.sessionId;
+  }
 
   if (signal.reason === 'timeout') {
     await tg.send(chatId, '⏱️ Claude hết thời gian, đã huỷ.', false);
@@ -184,8 +211,24 @@ export async function runClaude({ tg, chatId, cfg, session, prompt, signal, perm
       false,
     );
   } else if (exitCode !== 0) {
-    const detail = trace.stderr.trim().split('\n').pop() || '';
-    await tg.send(chatId, `⚠️ claude thoát với mã ${exitCode}${detail ? `\n${detail}` : ''}`, false);
+    const busy = BG_BUSY_RE.exec(trace.stderr);
+    if (busy) {
+      // Claude tự nói ra 3 lối thoát; biến chúng thành nút thay vì để người dùng
+      // đọc lệnh CLI rồi tự gõ.
+      await tg.sendButtons(
+        chatId,
+        `⛔ Hội thoại này đang bị một <b>background session</b> giữ ` +
+          `(<code>${htmlEscape(busy[2])}</code>).\n\nChọn cách đi tiếp:`,
+        [
+          [{ text: '🍴 Tách bản copy', data: 'f:fork' }],
+          [{ text: `🛑 Dừng nền rồi tiếp`, data: `f:stop:${busy[2]}` }],
+          [{ text: '🆕 Hội thoại mới', data: 'f:new' }],
+        ],
+      );
+    } else {
+      const detail = trace.stderr.trim().split('\n').pop() || '';
+      await tg.send(chatId, `⚠️ claude thoát với mã ${exitCode}${detail ? `\n${detail}` : ''}`, false);
+    }
   } else if (trace.sent === 0 && !trace.denied.length) {
     await tg.send(chatId, '✓ (Claude không trả về nội dung)', false);
   }

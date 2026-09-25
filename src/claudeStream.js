@@ -43,6 +43,11 @@ export class ClaudeTrace {
     this.denied = []; // tên các tool bị chặn quyền
     this.result = null; // sự kiện result cuối cùng
     this.sawJson = false; // đã gặp dòng JSON hợp lệ nào chưa
+    // session_id thật của lượt chạy này. Bắt lại là bắt buộc khi có --fork-session:
+    // fork sinh ra ID MỚI, không lưu thì lượt sau lại fork từ gốc cũ và mất mạch
+    // hội thoại. Cũng giúp thoát khỏi việc --continue tự chọn phiên mới nhất
+    // trong thư mục — có thể là phiên của một background agent.
+    this.sessionId = null;
   }
 
   // --- sink interface (dùng chung với Flusher trong runner.js)
@@ -91,6 +96,7 @@ export class ClaudeTrace {
   }
 
   #event(d) {
+    if (typeof d.session_id === 'string' && d.session_id) this.sessionId = d.session_id;
     if (d.type === 'system' && d.subtype === 'permission_denied') {
       this.denied.push(d.tool_name || '?');
       return this.#push(`⛔ Bị chặn quyền: <b>${htmlEscape(String(d.tool_name || '?'))}</b>`, true);
