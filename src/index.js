@@ -24,6 +24,7 @@ import {
 import fsp from 'node:fs/promises';
 import { togglePlay, nextVideo, closeYoutubeTabs, currentYoutubeUrl, NoTabError, NoAccessError, explainNoTab, ACCESS_HELP } from './ytcontrol.js';
 import { PERM_LEVELS } from './config.js';
+import { scan as scanJunk, clean as cleanJunk, TARGETS as JUNK_TARGETS, formatBytes } from './cleanup.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const esc = (s) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -225,6 +226,35 @@ class Bot {
       }
       await this.tg.editText(chatId, cb.message.message_id, `🛑 Đã dừng <code>${esc(bgId)}</code>, chạy lại.`);
       return this.approveAndRerun(chatId, sess, sess.permMode);
+    }
+
+    // --- dọn rác: cl:<key> | cl:all | cl:no ---
+    if (data.startsWith('cl:')) {
+      const key = data.slice(3);
+      if (key === 'no') {
+        await this.tg.answerCallback(cb.id, 'Đã huỷ');
+        return this.tg.editText(chatId, cb.message.message_id, '✖️ Đã huỷ dọn rác.');
+      }
+      const keys = key === 'all' ? JUNK_TARGETS.map((t) => t.key) : [key];
+      if (!keys.every((k) => JUNK_TARGETS.some((t) => t.key === k))) {
+        return this.tg.answerCallback(cb.id, 'Nút này đã hết hiệu lực.');
+      }
+      await this.tg.answerCallback(cb.id, 'Đang dọn…');
+      await this.tg.editText(chatId, cb.message.message_id, '🧹 Đang dọn…');
+      return this.execGuarded(chatId, sess, async (signal) => {
+        let total = 0;
+        const lines = [];
+        for (const k of keys) {
+          const r = await cleanJunk(k, signal);
+          if (r.items != null) {
+            lines.push(`${r.label}: ${r.items ? `đã đổ ${r.items} mục` : 'trống'}`);
+            continue;
+          }
+          total += r.freed || 0;
+          lines.push(`${r.label}: <b>${formatBytes(r.freed)}</b>${r.failed ? ` (${r.failed} mục đang bị giữ, bỏ qua)` : ''}`);
+        }
+        await this.tg.send(chatId, `✅ Dọn xong — giải phóng <b>${formatBytes(total)}</b>\n${lines.join('\n')}`, true);
+      });
     }
 
     if (data === 'y:no') {
@@ -648,6 +678,25 @@ class Bot {
         });
       }
 
+      case '/clean': {
+        return this.execGuarded(chatId, sess, async (signal) => {
+          await this.tg.send(chatId, '🔍 Đang quét rác…');
+          const found = await scanJunk(signal);
+          if (!found.length) return this.tg.send(chatId, 'Không tìm thấy gì để dọn.');
+          const size = (t) => (t.items != null ? `${t.items} mục` : formatBytes(t.bytes));
+          const total = found.reduce((n, t) => n + (t.bytes || 0), 0);
+          const buttons = found.map((t) => [{ text: `${t.label} · ${size(t)}`, data: `cl:${t.key}` }]);
+          buttons.push([{ text: '🧹 Dọn tất cả', data: 'cl:all' }, { text: '✖️ Huỷ', data: 'cl:no' }]);
+          await this.tg.sendButtons(
+            chatId,
+            `🧹 <b>Rác trên máy</b> — khoảng <b>${formatBytes(total)}</b>\n` +
+              found.map((t) => `${t.label}: <b>${size(t)}</b>`).join('\n') +
+              '\n\nChọn mục cần dọn. Cache sẽ được app tạo lại khi cần.',
+            buttons,
+          );
+        });
+      }
+
       case '/lock': {
         return this.execGuarded(chatId, sess, async (signal) => {
           await this.tg.send(chatId, '🔒 Đang khoá máy…');
@@ -932,6 +981,7 @@ Gửi file/ảnh vào đây = lưu xuống thư mục hiện tại của máy.
 /agents — xem các phiên nền &amp; trạng thái
 /result &lt;id&gt; — lấy câu trả lời của phiên nền
 /stopagent &lt;id&gt; [rm] — dừng (hoặc xoá) phiên nền
+/clean — quét &amp; dọn rác (cache, log, Thùng rác…)
 /lock · /sleep — khoá máy · cho máy ngủ
 /awake [phút] · /awake off — chống ngủ
 /pause · /play — tạm dừng / phát lại video YouTube
