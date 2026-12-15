@@ -9,13 +9,27 @@ import { Flusher } from './stream.js';
 import { childEnv, PERM_FLAG } from './config.js';
 import { ClaudeTrace } from './claudeStream.js';
 import { htmlEscape } from './telegram.js';
+import { listAgents } from './bgagents.js';
 
 export const shellQuote = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`;
 
-// Claude báo phiên đang bị background session giữ. Bắt cả session id và id nền
-// vì id nền mới là thứ `claude stop` cần.
-const BG_BUSY_RE =
-  /Session ([0-9a-f-]{8,}) is running as a background session \(([0-9a-z]+)\)/i;
+// Claude báo phiên đang bị một background session giữ.
+//
+// CỐ Ý khớp lỏng: câu chữ đã đổi giữa các bản Claude Code, và bản mới KHÔNG còn
+// kèm id nào nữa —
+//   2.1.273: "Session <sid> is running as a background session (<bgid>)."
+//   2.1.286: "That session is running in the background."
+// Regex cũ đòi cả hai id nên bản mới không khớp, và người dùng nhận lại nguyên
+// văn lỗi thay vì nút bấm. Nên: phát hiện bằng câu lỏng, còn id thì TRA từ
+// `claude agents --json` — đó là giao diện máy, ổn định hơn câu thông báo.
+const BG_BUSY_RE = /\brunning\b[^.]{0,40}\bbackground\b/i;
+
+// Một số bản kèm id nền trong ngoặc — rút ra được thì khỏi phải gọi
+// `claude agents`. Đã gặp cả ba dạng:
+//   "Session <sid> is running as a background session (<bgid>)."
+//   "That session is running in the background (<bgid>)."
+//   "That session is running in the background."          <- không có id nào
+const BG_ID_RE = /\bbackground[^(]{0,30}\(([0-9a-z]{6,})\)/i;
 
 // Dừng một background session để giải phóng hội thoại.
 export function claudeStop(cfg, id) {
@@ -211,19 +225,26 @@ export async function runClaude({ tg, chatId, cfg, session, prompt, signal, perm
       false,
     );
   } else if (exitCode !== 0) {
-    const busy = BG_BUSY_RE.exec(trace.stderr);
-    if (busy) {
-      // Claude tự nói ra 3 lối thoát; biến chúng thành nút thay vì để người dùng
-      // đọc lệnh CLI rồi tự gõ.
+    if (BG_BUSY_RE.test(trace.stderr)) {
+      // Tra id phiên nền đang giữ hội thoại này. Biết id thì mới đưa được nút
+      // "dừng nền rồi tiếp"; không biết thì vẫn còn fork và mở mới.
+      // Ưu tiên id in ngay trong thông báo; không có thì tra qua session id.
+      let bgId = BG_ID_RE.exec(trace.stderr)?.[1] || '';
+      const want = session.claudeSessionId || trace.sessionId || '';
+      if (!bgId && want) {
+        const { agents } = await listAgents(cfg);
+        bgId = (agents || []).find((a) => a.sessionId === want)?.id || '';
+      }
+      const rows = [[{ text: '🍴 Tách bản copy', data: 'f:fork' }]];
+      if (bgId) rows.push([{ text: 'Dừng nền rồi tiếp', data: `f:stop:${bgId}` }]);
+      rows.push([{ text: '🆕 Hội thoại mới', data: 'f:new' }]);
       await tg.sendButtons(
         chatId,
-        `⛔ Hội thoại này đang bị một <b>background session</b> giữ ` +
-          `(<code>${htmlEscape(busy[2])}</code>).\n\nChọn cách đi tiếp:`,
-        [
-          [{ text: '🍴 Tách bản copy', data: 'f:fork' }],
-          [{ text: `🛑 Dừng nền rồi tiếp`, data: `f:stop:${busy[2]}` }],
-          [{ text: '🆕 Hội thoại mới', data: 'f:new' }],
-        ],
+        `⛔ Hội thoại này đang bị một <b>background session</b> giữ` +
+          (bgId ? ` (<code>${htmlEscape(bgId)}</code>)` : '') +
+          '.\n\nChọn cách đi tiếp:' +
+          (bgId ? '' : '\n<i>Không tra được id phiên nền — gõ /agents để xem.</i>'),
+        rows,
       );
     } else {
       const detail = trace.stderr.trim().split('\n').pop() || '';
