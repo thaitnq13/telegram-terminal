@@ -25,6 +25,7 @@ import fsp from 'node:fs/promises';
 import { togglePlay, nextVideo, closeYoutubeTabs, currentYoutubeUrl, NoTabError, NoAccessError, explainNoTab, ACCESS_HELP } from './ytcontrol.js';
 import { PERM_LEVELS } from './config.js';
 import { scan as scanJunk, clean as cleanJunk, TARGETS as JUNK_TARGETS, formatBytes } from './cleanup.js';
+import { memStats, topApps, quitApp, diskStats } from './memory.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const esc = (s) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -123,6 +124,66 @@ class Bot {
       this.sessions.set(chatId, s);
     }
     return s;
+  }
+
+  // Báo cáo RAM + nút đóng các app ngốn RAM nhất.
+  async sendRam(chatId, signal) {
+    const [m, apps] = await Promise.all([memStats(signal), topApps(8, signal)]);
+    const pct = Math.round((m.used / m.total) * 100);
+    const level = m.freePct == null ? '' : m.freePct < 15 ? ' 🔴' : m.freePct < 35 ? ' 🟡' : ' 🟢';
+    const lines = [
+      `🧠 <b>RAM</b>: ${formatBytes(m.used)} / ${formatBytes(m.total)} (${pct}%)${level}`,
+      `• App: ${formatBytes(m.app)} · Wired: ${formatBytes(m.wired)} · Nén: ${formatBytes(m.compressed)}`,
+      `• Cache file: ${formatBytes(m.cached)} (macOS tự nhả khi cần)`,
+    ];
+    if (m.swapUsed != null) lines.push(`• Swap: ${formatBytes(m.swapUsed)}${m.swapUsed > m.total / 2 ? ' ⚠️ cao — máy đang phải dùng ổ đĩa thay RAM' : ''}`);
+    if (m.freePct != null) lines.push(`• Mức trống theo hệ thống: ${m.freePct}%`);
+    if (apps.length) {
+      lines.push('', '<b>App ngốn RAM nhất</b> (ước lượng):');
+      for (const a of apps) lines.push(`${esc(a.name)}: <b>${formatBytes(a.bytes)}</b>`);
+      lines.push('', 'Bấm để đóng app (app sẽ hỏi lưu nếu có thay đổi). Mở lại sau để giải phóng RAM bị giữ lâu.');
+    }
+    const buttons = apps
+      .filter((a) => Buffer.byteLength(`rm:${a.bundleId}`) <= 64)
+      .map((a) => [{ text: `✖️ Đóng ${a.name} · ${formatBytes(a.bytes)}`, data: `rm:${a.bundleId}` }]);
+    buttons.push([{ text: '🔄 Làm mới', data: 'rm:!r' }]);
+    await this.tg.sendButtons(chatId, lines.join('\n'), buttons);
+  }
+
+  // Tổng hợp RAM + ổ đĩa + rác, kèm nút đóng app nặng và dọn rác ở cùng một chỗ.
+  // Nút dùng lại handler của /ram (rm:) và /clean (cl:).
+  async sendOptimize(chatId, signal) {
+    const [m, disk, apps, junk] = await Promise.all([memStats(signal), diskStats(), topApps(5, signal), scanJunk(signal)]);
+    const ramPct = Math.round((m.used / m.total) * 100);
+    const diskPct = Math.round((disk.used / disk.total) * 100);
+    const junkBytes = junk.reduce((n, t) => n + (t.bytes || 0), 0);
+    const trash = junk.find((t) => t.items != null)?.items || 0;
+    const swapHigh = m.swapUsed != null && m.swapUsed > m.total / 2;
+    const diskLow = disk.free < 20 * 2 ** 30 || diskPct >= 90;
+
+    const lines = [
+      '⚡ <b>Tối ưu máy</b>',
+      '',
+      `🧠 <b>RAM</b>: ${formatBytes(m.used)} / ${formatBytes(m.total)} (${ramPct}%)` +
+        (m.swapUsed != null ? ` · Swap ${formatBytes(m.swapUsed)}${swapHigh ? ' ⚠️' : ''}` : ''),
+      `💾 <b>Ổ đĩa</b>: ${formatBytes(disk.used)} / ${formatBytes(disk.total)} (${diskPct}%) · còn trống <b>${formatBytes(disk.free)}</b>${diskLow ? ' ⚠️' : ''}`,
+      `🧹 <b>Rác</b>: khoảng <b>${formatBytes(junkBytes)}</b>${trash ? ` + ${trash} mục trong Thùng rác` : ''}`,
+    ];
+    const tips = [];
+    if (swapHigh) tips.push('Swap cao: máy đang dùng ổ đĩa thay RAM → đóng bớt app nặng bên dưới.');
+    if (diskLow) tips.push('Ổ đĩa gần đầy: macOS cần chỗ trống cho swap, ổ đầy làm máy chậm hẳn → dọn rác.');
+    if (tips.length) lines.push('', ...tips.map((t) => `💡 ${t}`));
+    if (apps.length) {
+      lines.push('', '<b>App ngốn RAM nhất</b>:');
+      for (const a of apps) lines.push(`${esc(a.name)}: <b>${formatBytes(a.bytes)}</b>`);
+    }
+
+    const buttons = apps
+      .filter((a) => Buffer.byteLength(`rm:${a.bundleId}`) <= 64)
+      .map((a) => [{ text: `✖️ Đóng ${a.name} · ${formatBytes(a.bytes)}`, data: `rm:${a.bundleId}` }]);
+    if (junk.length) buttons.push([{ text: `🧹 Dọn tất cả rác · ${formatBytes(junkBytes)}`, data: 'cl:all' }]);
+    buttons.push([{ text: '🔄 Làm mới', data: 'op:!r' }]);
+    await this.tg.sendButtons(chatId, lines.join('\n'), buttons);
   }
 
   // Mỗi chat chỉ chạy 1 lệnh tại một thời điểm; gắn signal huỷ được qua /cancel
@@ -226,6 +287,32 @@ class Bot {
       }
       await this.tg.editText(chatId, cb.message.message_id, `🛑 Đã dừng <code>${esc(bgId)}</code>, chạy lại.`);
       return this.approveAndRerun(chatId, sess, sess.permMode);
+    }
+
+    if (data === 'op:!r') {
+      await this.tg.answerCallback(cb.id, 'Đang đo lại…');
+      return this.execGuarded(chatId, sess, (signal) => this.sendOptimize(chatId, signal));
+    }
+
+    // --- RAM: rm:<bundleId> (đóng app) | rm:!r (làm mới) ---
+    if (data.startsWith('rm:')) {
+      const id = data.slice(3);
+      if (id === '!r') {
+        await this.tg.answerCallback(cb.id, 'Đang đo lại…');
+        return this.execGuarded(chatId, sess, (signal) => this.sendRam(chatId, signal));
+      }
+      await this.tg.answerCallback(cb.id, 'Đang đóng app…');
+      return this.execGuarded(chatId, sess, async (signal) => {
+        const before = await memStats(signal);
+        const closed = await quitApp(id, signal);
+        if (!closed) {
+          return this.tg.send(chatId, `⚠️ <code>${esc(id)}</code> chưa đóng — có thể app đang hỏi lưu file. Xử lý trên máy rồi bấm 🔄.`, true);
+        }
+        await sleep(1500); // để hệ thống kịp thu hồi bộ nhớ
+        const after = await memStats(signal);
+        await this.tg.send(chatId, `✅ Đã đóng <code>${esc(id)}</code> — RAM đang dùng ${formatBytes(before.used)} → <b>${formatBytes(after.used)}</b>`, true);
+        return this.sendRam(chatId, signal);
+      });
     }
 
     // --- dọn rác: cl:<key> | cl:all | cl:no ---
@@ -678,6 +765,17 @@ class Bot {
         });
       }
 
+      case '/optimize': {
+        return this.execGuarded(chatId, sess, async (signal) => {
+          await this.tg.send(chatId, '🔍 Đang đo RAM, ổ đĩa và quét rác…');
+          return this.sendOptimize(chatId, signal);
+        });
+      }
+
+      case '/ram': {
+        return this.execGuarded(chatId, sess, (signal) => this.sendRam(chatId, signal));
+      }
+
       case '/clean': {
         return this.execGuarded(chatId, sess, async (signal) => {
           await this.tg.send(chatId, '🔍 Đang quét rác…');
@@ -982,6 +1080,8 @@ Gửi file/ảnh vào đây = lưu xuống thư mục hiện tại của máy.
 /result &lt;id&gt; — lấy câu trả lời của phiên nền
 /stopagent &lt;id&gt; [rm] — dừng (hoặc xoá) phiên nền
 /clean — quét &amp; dọn rác (cache, log, Thùng rác…)
+/ram — xem RAM, swap &amp; đóng app ngốn RAM
+/optimize — tổng hợp RAM + ổ đĩa + rác, tối ưu trong một chỗ
 /lock · /sleep — khoá máy · cho máy ngủ
 /awake [phút] · /awake off — chống ngủ
 /pause · /play — tạm dừng / phát lại video YouTube
