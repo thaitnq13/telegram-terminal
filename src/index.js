@@ -789,7 +789,7 @@ class Bot {
             chatId,
             `🧹 <b>Rác trên máy</b> — khoảng <b>${formatBytes(total)}</b>\n` +
               found.map((t) => `${t.label}: <b>${size(t)}</b>`).join('\n') +
-              '\n\nChọn mục cần dọn. Cache sẽ được app tạo lại khi cần.',
+              '\n\nChọn mục cần dọn. Cache sẽ được tạo lại khi cần (build Gradle/Flutter lần sau sẽ chậm hơn).',
             buttons,
           );
         });
@@ -1079,7 +1079,7 @@ Gửi file/ảnh vào đây = lưu xuống thư mục hiện tại của máy.
 /agents — xem các phiên nền &amp; trạng thái
 /result &lt;id&gt; — lấy câu trả lời của phiên nền
 /stopagent &lt;id&gt; [rm] — dừng (hoặc xoá) phiên nền
-/clean — quét &amp; dọn rác (cache, log, Thùng rác…)
+/clean — quét &amp; dọn rác (cache app, Gradle, Dart, log, Thùng rác…)
 /ram — xem RAM, swap &amp; đóng app ngốn RAM
 /optimize — tổng hợp RAM + ổ đĩa + rác, tối ưu trong một chỗ
 /lock · /sleep — khoá máy · cho máy ngủ

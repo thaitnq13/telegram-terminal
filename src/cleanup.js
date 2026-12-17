@@ -15,6 +15,10 @@ export const TARGETS = [
   { key: 'logs', label: '📜 Log', dir: path.join(HOME, 'Library/Logs') },
   { key: 'xcode', label: '🔨 Xcode DerivedData', dir: path.join(HOME, 'Library/Developer/Xcode/DerivedData') },
   { key: 'npm', label: '📦 Cache npm', dir: path.join(HOME, '.npm/_cacache') },
+  // Cache dev tool: tự tải/tạo lại ở lần build hoặc mở project kế tiếp (lần đó chậm hơn).
+  // Không đụng ~/.gradle/wrapper (bản Gradle đã tải) hay SDK Android.
+  { key: 'gradle', label: '🐘 Cache Gradle', dir: path.join(HOME, '.gradle/caches') },
+  { key: 'dart', label: '🎯 Cache phân tích Dart/Flutter', dir: path.join(HOME, '.dartServer/.analysis-driver') },
   // ~/.Trash bị TCC chặn (đã kiểm trên máy này: "Operation not permitted") nếu
   // không cấp Full Disk Access, nên nhờ Finder đọc và đổ thay.
   { key: 'trash', label: '🗑️ Thùng rác', finder: true },
